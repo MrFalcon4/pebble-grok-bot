@@ -1,0 +1,61 @@
+{
+  "name": "grok-bot-watch",
+  "author": "einar falcon",
+  "version": "1.0.0",
+  "license": "MIT",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Grok Bot",
+    "uuid": "c9c7f336-0e63-47fe-9711-70fa05e6e78e",
+    "sdkVersion": "3",
+    "manifestVersion": 2,
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "emery"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "capabilities": [
+      "microphone"
+    ],
+    "messageKeys": [
+      "hello",
+      "cmd",
+      "idx",
+      "seq",
+      "part",
+      "parts",
+      "status",
+      "total",
+      "id",
+      "name",
+      "text"
+    ],
+    "resources": {
+      "media": []
+    },
+    "usesPermissions": [
+      {
+        "name": "WatchMicrophone",
+        "reason": "To turn your voice into a message for your Grok Bot",
+        "required": true
+      },
+      {
+        "name": "InvokeAction",
+        "plugin": "80ee6780-856f-411f-954b-4553ba7f2af8",
+        "reason": "To send your messages to your Grok Bots and read their replies",
+        "required": true
+      }
+    ]
+  },
+  "scripts": {
+    "test": "node --test tests/js/*.test.js && sh tests/c/run.sh",
+    "test:js": "node --test tests/js/*.test.js",
+    "test:c": "sh tests/c/run.sh"
+  }
+}

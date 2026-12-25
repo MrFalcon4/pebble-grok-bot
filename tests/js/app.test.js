@@ -1,0 +1,387 @@
+'use strict';
+var test = require('node:test');
+var assert = require('node:assert');
+var createApp = require('../../src/pkjs/app').createApp;
+var P = require('../../src/pkjs/protocol');
+var T = require('../../src/pkjs/thread');
+var h = require('./helpers');
+
+var UUID = P.PLUGIN_UUID;
+
+function boot() {
+  var clock = h.createClock();
+  var fake = h.createPebble();
+  var app = createApp({ Pebble: fake.P, schedule: clock.schedule, cancel: clock.cancel, now: clock.now });
+  app.start();
+  fake.subs.configured.onData({ instances: [{ instanceId: 'grok-bot', properties: {
+    configured: { boolean: { value: true }, shortText: { text: 'Connected' } } } }] });
+  fake.subs.chats.onData({ instances: [
+    { instanceId: 'id-atlas', properties: { name: { shortText: { text: 'Atlas' } } } },
+    { instanceId: 'id-twin-1', properties: { name: { shortText: { text: 'Twin' } } } },
+    { instanceId: 'id-twin-2', properties: { name: { shortText: { text: 'Twin' } } } }
+  ] });
+  clock.advance(20000);   // let the one-shot first-data timer fire
+  return { clock: clock, fake: fake, app: app };
+}
+
+function nextCall(b, action) {
+  var c = b.fake.invocations.shift();
+  assert.ok(c, 'expected a ' + action + ' call');
+  assert.strictEqual(c.req.action, action);
+  assert.strictEqual(c.req.plugin, UUID);
+  return c;
+}
+
+async function answerRead(b, text) {
+  await h.flush();
+  var c = nextCall(b, 'read_grok_bot');
+  c.resolve({ ok: true, text: text });
+  await h.flush();
+  await h.flush();
+  return c;
+}
+
+async function failRead(b, err) {
+  await h.flush();
+  var c = nextCall(b, 'read_grok_bot');
+  c.reject(err || { ok: false, code: 'PLUGIN_UNAVAILABLE', message: 'timeout' });
+  await h.flush();
+  await h.flush();
+  return c;
+}
+
+function threads(b) {
+  // Reassemble thread transfers sent to the watch.
+  var out = [];
+  var cur = null;
+  b.fake.sent.forEach(function (m) {
+    if (m.cmd === P.PCMD_THREAD) {
+      cur = { id: m.id, status: m.status, parts: m.parts, text: '' };
+      out.push(cur);
+      if (m.parts === 0) cur = null;
+    } else if (m.cmd === P.PCMD_CHUNK && cur) {
+      cur.text += m.text;
+    }
+  });
+  return out.map(function (t) { t.entries = T.decode(t.text); return t; });
+}
+
+function lastThread(b) {
+  var t = threads(b);
+  return t[t.length - 1];
+}
+
+function states(b) {
+  return b.fake.sent.filter(function (m) { return m.cmd === P.PCMD_STATE || m.cmd === P.PCMD_THREAD; })
+    .map(function (m) { return m.status; });
+}
+
+// Timer delays except the one-shot 20 s first-data timer started at boot.
+function pollDelays(b) {
+  return b.clock.delays().filter(function (d) { return d !== 20000; }).sort(function (a, c) { return a - c; });
+}
+
+function reads(b) {
+  return b.fake.invocations.filter(function (c) { return c.req.action === 'read_grok_bot'; }).length;
+}
+
+test('bot list is forwarded with instanceIds', function () {
+  var b = boot();
+  var bots = b.fake.sent.filter(function (m) { return m.cmd === P.PCMD_BOT; });
+  assert.deepStrictEqual(bots.map(function (m) { return m.id; }), ['id-atlas', 'id-twin-1', 'id-twin-2']);
+});
+
+test('routing uses instanceId, never a name; unknown ids are ignored', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-twin-2' } });
+  var c = await answerRead(b, 'Twin has no replies yet.');
+  assert.strictEqual(c.req.args.chat_id, 'id-twin-2');
+
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-twin-1', text: 'hello' } });
+  var pre = await answerRead(b, 'Twin has no replies yet.');   // no baseline for this bot yet
+  assert.strictEqual(pre.req.args.chat_id, 'id-twin-1');
+  var s = nextCall(b, 'send_to_agent');
+  assert.strictEqual(s.req.args.chat_id, 'id-twin-1');
+  assert.strictEqual(s.req.args.message, 'hello');
+
+  var before = b.fake.invocations.length;
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'Twin', text: 'ambiguous' } });
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'Atlas' } });
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 42 } });
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN } });
+  await h.flush();
+  assert.strictEqual(b.fake.invocations.length, before);
+});
+
+test('send: receipt then polling finds the new reply and settles after the quiet period', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old reply');
+
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'do it' } });
+  await h.flush();
+  var s = nextCall(b, 'send_to_agent');   // baseline already known: no pre-send read
+  s.resolve({ ok: true, text: 'Message sent to Atlas.' });
+  await h.flush();
+  assert.strictEqual(lastThread(b).status, P.CHAT_THINKING);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }),
+    ['Aold reply', 'Udo it']);
+
+  // Backoff schedule: first poll after 4000 ms.
+  assert.deepStrictEqual(pollDelays(b), [4000]);
+  b.clock.advance(4000);
+  await answerRead(b, 'Atlas: old reply');
+  assert.deepStrictEqual(pollDelays(b), [6000]);
+  b.clock.advance(6000);
+  await answerRead(b, 'Atlas: old reply');
+  assert.deepStrictEqual(pollDelays(b), [10000]);
+  b.clock.advance(10000);
+  await answerRead(b, 'Atlas: old reply');
+  assert.deepStrictEqual(pollDelays(b), [15000]);
+  b.clock.advance(15000);
+  await answerRead(b, 'Atlas: old reply\n\nfirst part');
+  assert.strictEqual(lastThread(b).status, P.CHAT_ONLINE);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }),
+    ['Aold reply', 'Udo it', 'Afirst part']);
+  // After a reply, poll again after the quiet period for multi-message answers.
+  assert.deepStrictEqual(pollDelays(b), [6000]);
+  b.clock.advance(6000);
+  await answerRead(b, 'Atlas: old reply\n\nfirst part\n\nsecond part');
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }),
+    ['Aold reply', 'Udo it', 'Afirst part', 'Asecond part']);
+  assert.deepStrictEqual(pollDelays(b), [6000]);
+  b.clock.advance(6000);
+  await answerRead(b, 'Atlas: old reply\n\nfirst part\n\nsecond part');
+  // Quiet for QUIET_MS: polling stops.
+  assert.strictEqual(b.app._debug().polling, false);
+  assert.strictEqual(b.clock.pending(), 0);
+});
+
+test('polling stops at the budget with NO REPLY when nothing arrives', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'hi' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  var polls = 0;
+  for (var i = 0; i < 40 && b.app._debug().polling; i++) {
+    var d = pollDelays(b)[0];
+    assert.ok(d <= 15000, 'poll delay too long: ' + d);
+    b.clock.advance(d);
+    await answerRead(b, 'Atlas has no replies yet.');
+    polls++;
+  }
+  assert.strictEqual(b.app._debug().polling, false);
+  assert.ok(polls >= 5 && polls <= 12, 'polls=' + polls);
+  assert.strictEqual(states(b)[states(b).length - 1], P.CHAT_NO_REPLY);
+});
+
+test('polling is cancelled on leave and on switching bots', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'hi' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  assert.strictEqual(b.app._debug().polling, true);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_LEAVE } });
+  assert.strictEqual(b.app._debug().polling, false);
+  b.clock.advance(60000);
+  await h.flush();
+  assert.strictEqual(reads(b), 0);
+
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'again' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  assert.strictEqual(b.app._debug().polling, true);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-twin-1' } });
+  assert.strictEqual(b.app._debug().polling, false);
+  await answerRead(b, 'Twin has no replies yet.');
+  b.clock.advance(60000);
+  await h.flush();
+  assert.strictEqual(reads(b), 0);
+});
+
+test('a poll in flight when the user leaves does not update the watch', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'hi' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b.clock.advance(4000);
+  await h.flush();
+  var c = nextCall(b, 'read_grok_bot');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_LEAVE } });
+  var n = b.fake.sent.length;
+  c.resolve({ ok: true, text: 'Atlas: late reply' });
+  await h.flush();
+  await h.flush();
+  assert.strictEqual(b.fake.sent.length, n);
+  assert.strictEqual(b.app._debug().polling, false);
+  assert.deepStrictEqual(pollDelays(b), []);
+});
+
+test('uncertain delivery is shown as UNCERTAIN and never resent', async function () {
+  var failures = [
+    { ok: false, code: 'PLUGIN_UNAVAILABLE', message: 'Grok Bot delivery is uncertain. Check Grok Bot before sending again.' },
+    { ok: false, code: 'TIMEOUT', message: 'timed out' },
+    { ok: false, code: 'UNKNOWN', message: '' }
+  ];
+  for (var i = 0; i < failures.length; i++) {
+    var b = boot();
+    b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+    await answerRead(b, 'Atlas: old');
+    b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'maybe' } });
+    await h.flush();
+    nextCall(b, 'send_to_agent').reject(failures[i]);
+    await h.flush();
+    await h.flush();
+    assert.strictEqual(lastThread(b).status, P.CHAT_UNCERTAIN, JSON.stringify(failures[i]));
+    b.clock.advance(120000);
+    await h.flush();
+    var sends = b.fake.invocations.filter(function (c) { return c.req.action === 'send_to_agent'; });
+    assert.strictEqual(sends.length, 0, 'must not resend');
+    assert.strictEqual(b.fake.invocations.length, 0);
+  }
+});
+
+test('definite "not sent" failures are reported as errors, auth failures as signed out', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'x' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').reject({ ok: false, code: 'PLUGIN_UNAVAILABLE',
+    message: 'Grok Bot is responding slowly, so the message was not sent.' });
+  await h.flush();
+  await h.flush();
+  assert.strictEqual(lastThread(b).status, P.CHAT_ERROR);
+  assert.ok(lastThread(b).entries.some(function (e) { return e.role === 'N' && /Not sent/.test(e.text); }));
+
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'y' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').reject({ ok: false, code: 'INVALID_ARGS', message: 'bad' });
+  await h.flush();
+  await h.flush();
+  assert.strictEqual(lastThread(b).status, P.CHAT_ERROR);
+
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'z' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').reject({ ok: false, code: 'AUTH_REQUIRED', message: 'sign in' });
+  await h.flush();
+  await h.flush();
+  var bots = b.fake.sent.filter(function (m) { return m.cmd === P.PCMD_BOTS; });
+  assert.strictEqual(bots[bots.length - 1].status, P.LINK_SIGNED_OUT);
+});
+
+test('pre-send read failure falls back to the last known snapshot', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: one\n\ntwo');
+  // Make the snapshot stale: a manual check fails, snapshotOk stays... still true.
+  // Simulate unknown freshness by failing the open read of a fresh app instead.
+  var b2 = boot();
+  b2.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await failRead(b2);                                  // open read fails: no baseline
+  b2.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'go' } });
+  await failRead(b2);                                  // pre-send read fails too
+  var s = nextCall(b2, 'send_to_agent');
+  s.resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b2.clock.advance(4000);
+  await answerRead(b2, 'Atlas: one\n\ntwo');            // only old replies
+  var lt = lastThread(b2);
+  assert.deepStrictEqual(lt.entries.filter(function (e) { return e.role === 'A'; })
+    .map(function (e) { return e.text; }), ['one', 'two']);
+  assert.strictEqual(lt.status, P.CHAT_THINKING, 'old replies must not count as the answer');
+  b2.clock.advance(6000);
+  await answerRead(b2, 'Atlas: one\n\ntwo\n\nthree');   // the real answer
+  lt = lastThread(b2);
+  assert.deepStrictEqual(lt.entries.filter(function (e) { return e.role === 'A'; })
+    .map(function (e) { return e.text; }), ['one', 'two', 'three']);
+  assert.strictEqual(lt.status, P.CHAT_ONLINE);
+});
+
+test('pre-send read failure uses replies already shown when the open read worked earlier', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: one');
+  // Force the pre-send path to re-read by making the snapshot not ok: send,
+  // uncertain result keeps snapshot; instead check direct behavior below.
+  var th = b.app._debug().threads['id-atlas'];
+  th.snapshotOk = false;
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'go' } });
+  await failRead(b);
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  assert.deepStrictEqual(th.snapshot, ['one']);
+  b.clock.advance(4000);
+  await answerRead(b, 'Atlas: one');
+  assert.strictEqual(lastThread(b).status, P.CHAT_THINKING);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }), ['Aone', 'Ugo']);
+});
+
+test('opening a bot twice does not duplicate replies on the phone side', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: one\n\ntwo');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_LEAVE } });
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: one\n\ntwo');
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }), ['Aone', 'Atwo']);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: two\n\nthree');
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }),
+    ['Aone', 'Atwo', 'Athree']);
+});
+
+test('manual check after uncertain delivery picks up a new reply', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'maybe' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').reject({ ok: false, code: 'PLUGIN_UNAVAILABLE', message: 'delivery is uncertain' });
+  await h.flush();
+  await h.flush();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old');
+  assert.strictEqual(lastThread(b).status, P.CHAT_UNCERTAIN);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old\n\nanswer');
+  assert.strictEqual(lastThread(b).status, P.CHAT_ONLINE);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }),
+    ['Aold', 'Umaybe', 'Aanswer']);
+});
+
+test('long threads are sent as UTF-8-safe chunks of at most 700 bytes', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var reps = [];
+  for (var i = 0; i < 8; i++) reps.push(('Réponse 😀 ' + i + ' ').repeat(12));
+  await answerRead(b, 'Atlas: ' + reps.join('\n\n'));
+  var chunks = b.fake.sent.filter(function (m) { return m.cmd === P.PCMD_CHUNK; });
+  assert.ok(chunks.length >= 2);
+  var U = require('../../src/pkjs/utf8');
+  chunks.forEach(function (c) { assert.ok(U.byteLength(c.text) <= 700); });
+  assert.strictEqual(lastThread(b).entries.length, 8);
+});
+
+test('thread encoding round-trips and drops oldest entries to fit', function () {
+  var th = T.createThread();
+  T.push(th, 'U', 'hi');
+  T.push(th, 'A', 'yo');
+  assert.deepStrictEqual(T.decode(T.encode(th.entries, 4095)), [{ role: 'U', text: 'hi' }, { role: 'A', text: 'yo' }]);
+  var enc = T.encode([{ role: 'A', text: 'aaaa' }, { role: 'A', text: 'bbbb' }], 6);
+  assert.strictEqual(enc, 'Abbbb');
+  for (var i = 0; i < 40; i++) T.push(th, 'A', 'r' + i);
+  assert.strictEqual(th.entries.length, T.MAX_ENTRIES);
+});
