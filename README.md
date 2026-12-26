@@ -14,6 +14,14 @@ Target: Pebble Time 2 (`emery`), 200x228, 64 colors, touch, microphone. Emery on
 
 Not published to the app store.
 
+## Latest build
+
+Download the newest merged `main` build from this permanent link:
+
+https://github.com/MrFalcon4/pebble-grok-bot/releases/download/latest/pebble-grok-bot.pbw
+
+On your phone, open that URL and open the downloaded `pebble-grok-bot.pbw` with the Pebble app to install it on a Pebble Time 2. Merging a pull request into `main` tests, builds, and replaces this file automatically. Pull request builds are also uploaded as workflow artifacts on the matching Actions run.
+
 ## Controls
 
 | Where | Input | Action |
@@ -53,7 +61,7 @@ and **No phone** (shown when the phone is disconnected and no bots are cached).
 ## Build and test
 
 ```sh
-pebble clean && pebble build          # release build -> build/app.pbw
+pebble clean && pebble build          # release build -> build/pebble-grok-bot.pbw
 GROKBOT_DEMO=1 pebble build           # emulator demo build
 GROKBOT_DEMO=1 GROKBOT_DEMO_SCENE=signedout pebble build   # demo build, signed out
 npm test                              # 25 Node tests + host C tests

@@ -1,0 +1,201 @@
+name: Build and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Keep the default token read-only so pull requests from forks cannot mint
+# write permissions. The release job grants contents: write only when needed.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test-and-build:
+    name: Test and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install host test toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc build-essential
+          # tests/c/run.sh invokes `cc` with ASan/UBSan. Prefer gcc when `cc`
+          # points at clang without compiler-rt sanitizer libraries.
+          if cc --version 2>/dev/null | grep -qi clang; then
+            sudo update-alternatives --set cc /usr/bin/gcc
+          fi
+          cc --version
+          node --version
+          npm --version
+
+      - name: Run JS and host C tests
+        run: |
+          set -euo pipefail
+          npm test
+
+      - name: Install Pebble toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v pipx >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pipx python3-venv
+          fi
+          pipx install uv
+          pipx install pebble-tool
+          export PATH="${PIPX_BIN_DIR:-/opt/pipx_bin}:${HOME}/.local/bin:${PATH}"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          if [ -n "${PIPX_BIN_DIR:-}" ]; then
+            echo "${PIPX_BIN_DIR}" >> "${GITHUB_PATH}"
+          fi
+          command -v uv
+          command -v pebble
+          uv --version
+          pebble --version
+          pebble sdk install latest
+          pebble sdk list
+
+      - name: Build release pbw
+        run: |
+          set -euo pipefail
+          pebble clean
+          pebble build
+
+          mapfile -t pbw_candidates < <(find build -type f -name '*.pbw' | LC_ALL=C sort)
+          if [ "${#pbw_candidates[@]}" -eq 0 ]; then
+            echo "pebble build did not produce a .pbw under build/" >&2
+            find build -maxdepth 3 -type f -print >&2 || true
+            exit 1
+          fi
+          if [ "${#pbw_candidates[@]}" -ne 1 ]; then
+            echo "Expected exactly one .pbw under build/, found ${#pbw_candidates[@]}:" >&2
+            printf '  %s\n' "${pbw_candidates[@]}" >&2
+            exit 1
+          fi
+
+          cp -- "${pbw_candidates[0]}" pebble-grok-bot.pbw
+          if [ ! -s pebble-grok-bot.pbw ]; then
+            echo "pebble-grok-bot.pbw is missing or empty" >&2
+            exit 1
+          fi
+
+          bytes="$(wc -c < pebble-grok-bot.pbw | tr -d '[:space:]')"
+          echo "Copied ${pbw_candidates[0]} -> pebble-grok-bot.pbw"
+          echo "pebble-grok-bot.pbw size: ${bytes} bytes"
+          sha256sum pebble-grok-bot.pbw
+
+      - name: Upload pbw artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pebble-grok-bot-pbw
+          path: pebble-grok-bot.pbw
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Rolling latest release
+    needs: test-and-build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download pbw artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pebble-grok-bot-pbw
+          path: dist
+
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          pbw="dist/pebble-grok-bot.pbw"
+          if [ ! -s "${pbw}" ]; then
+            echo "${pbw} is missing or empty" >&2
+            exit 1
+          fi
+
+          bytes="$(wc -c < "${pbw}" | tr -d '[:space:]')"
+          sha256="$(sha256sum "${pbw}" | awk '{print $1}')"
+          commit_sha="${GITHUB_SHA}"
+          commit_title="$(git log -1 --pretty=%s "${commit_sha}")"
+
+          echo "Publishing ${pbw} (${bytes} bytes)"
+          echo "Commit: ${commit_sha}"
+          echo "Title: ${commit_title}"
+          echo "SHA256: ${sha256}"
+
+          notes_file="$(mktemp)"
+          {
+            echo "Automated release build of \`pebble-grok-bot.pbw\` from \`main\`."
+            echo
+            echo "- Commit: \`${commit_sha}\`"
+            printf -- '- Title: %s\n' "${commit_title}"
+            echo "- SHA256: \`${sha256}\`"
+            echo "- Size: ${bytes} bytes"
+            echo
+            echo "Download: https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/pebble-grok-bot.pbw"
+          } > "${notes_file}"
+
+          tag_exists=0
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" >/dev/null 2>&1; then
+            tag_exists=1
+            gh api \
+              --method PATCH \
+              "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+              -f sha="${commit_sha}" \
+              -F force=true \
+              >/dev/null
+          fi
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest \
+              --title "Latest main build" \
+              --notes-file "${notes_file}" \
+              --latest
+            gh release upload latest "${pbw}" --clobber
+          else
+            if [ "${tag_exists}" -eq 1 ]; then
+              gh release create latest \
+                --title "Latest main build" \
+                --notes-file "${notes_file}" \
+                --latest \
+                "${pbw}"
+            else
+              gh release create latest \
+                --target "${commit_sha}" \
+                --title "Latest main build" \
+                --notes-file "${notes_file}" \
+                --latest \
+                "${pbw}"
+            fi
+          fi
+
+          resolved_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/latest" --jq .sha)"
+          if [ "${resolved_sha}" != "${commit_sha}" ]; then
+            echo "latest tag points at ${resolved_sha}, expected ${commit_sha}" >&2
+            exit 1
+          fi
+
+          echo "Rolling release latest now points at ${resolved_sha}"
+          gh release view latest
