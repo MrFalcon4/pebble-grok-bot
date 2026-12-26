@@ -146,7 +146,7 @@ static const char *status_label(void) {
 static void draw_header(GContext *ctx, GRect b) {
   const Bot *bot = current_bot();
   const char *name = bot ? bot->name : "Grok Bot";
-  ui_avatar(ctx, GPoint(20, 16), 11, name, false);
+  ui_bot_avatar(ctx, GPoint(20, 16), 11, s_bot_id, name, false);
 
   const char *st = status_label();
   if (st != s_pill_label_cache) {
@@ -159,17 +159,19 @@ static void draw_header(GContext *ctx, GRect b) {
   GRect pill = GRect(b.size.w - 6 - pill_w, 7, pill_w, 18);
   bool accent = comm_connected() && (s_m->chat_state == CHAT_SENDING || s_m->chat_state == CHAT_THINKING);
   bool warn = comm_connected() && s_m->chat_state == CHAT_UNCERTAIN;
+  GColor pill_fg = GColorLightGray;
   if (accent) {
-    ui_fill_round(ctx, pill, 8, GColorPictonBlue);
+    ui_fill_round(ctx, pill, 8, ui_bot_color(s_bot_id, name));
+    pill_fg = ui_bot_fg(s_bot_id, name);
   } else if (warn) {
     ui_fill_round(ctx, pill, 8, GColorWhite);
+    pill_fg = GColorBlack;
   } else {
     graphics_context_set_stroke_color(ctx, GColorLightGray);
     graphics_draw_round_rect(ctx, pill, 8);
   }
   ui_text(ctx, st, FONT_KEY_GOTHIC_14_BOLD, GRect(pill.origin.x, pill.origin.y - 2, pill.size.w, 18),
-          (accent || warn) ? GColorBlack : GColorLightGray, GTextAlignmentCenter,
-          GTextOverflowModeTrailingEllipsis);
+          pill_fg, GTextAlignmentCenter, GTextOverflowModeTrailingEllipsis);
 
   int name_w = pill.origin.x - 38 - 4;
   ui_text(ctx, name, FONT_KEY_GOTHIC_18_BOLD, GRect(38, 3, name_w, 26), GColorWhite,
@@ -201,9 +203,11 @@ static void draw_bubble(GContext *ctx, GRect b, const ThreadMsg *msg, const Bubb
 }
 
 static void draw_typing(GContext *ctx, int y) {
+  const Bot *bot = current_bot();
+  const char *name = bot ? bot->name : "Grok Bot";
   GRect r = GRect(8, y, 46, 24);
   ui_fill_round(ctx, r, 8, GColorDarkGray);
-  graphics_context_set_fill_color(ctx, GColorLightGray);
+  graphics_context_set_fill_color(ctx, ui_bot_color(s_bot_id, name));
   for (int i = 0; i < 3; i++) graphics_fill_circle(ctx, GPoint(19 + i * 12, y + 12), 3);
 }
 

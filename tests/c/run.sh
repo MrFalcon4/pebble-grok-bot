@@ -10,3 +10,5 @@ cc $FLAGS -I../../src/c thread_test.c ../../src/c/thread.c ../../src/c/utf8.c -o
 ./thread_test.out
 cc $FLAGS -Ishim -I../../src/c model_test.c ../../src/c/model.c ../../src/c/thread.c ../../src/c/utf8.c -o model_test.out
 ./model_test.out
+cc $FLAGS -I../../src/c bot_icon_test.c ../../src/c/bot_icon.c -o bot_icon_test.out
+./bot_icon_test.out
