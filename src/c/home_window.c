@@ -35,11 +35,28 @@ static void clamp_scroll(int16_t h) {
   if (s_scroll < 0) s_scroll = 0;
 }
 
-static const char *preview_for(const Model *m, const Bot *b) {
+static void preview_for(const Model *m, const Bot *b, char *out, size_t out_size) {
   if (strncmp(m->thread_id, b->id, ID_BYTES) == 0 && m->msg_count > 0) {
-    return m->msgs[m->msg_count - 1].text;
+    const char *src = m->msgs[m->msg_count - 1].text;
+    size_t j = 0;
+    bool prev_space = true;
+    for (size_t i = 0; src[i] && j + 1 < out_size; i++) {
+      char c = src[i];
+      if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+      if (c == ' ') {
+        if (prev_space) continue;
+        prev_space = true;
+      } else {
+        prev_space = false;
+      }
+      out[j++] = c;
+    }
+    if (j > 0) {
+      out[j] = '\0';
+      return;
+    }
   }
-  return "Tap to talk";
+  snprintf(out, out_size, "Tap to talk");
 }
 
 static void draw_header(GContext *ctx, GRect b) {
@@ -87,7 +104,9 @@ static void draw_row(GContext *ctx, GRect b, int i, int y) {
   int tw = card.size.w - 50;
   ui_text(ctx, bot->name, FONT_KEY_GOTHIC_18_BOLD, GRect(tx, y + 2, tw, 24), GColorWhite,
           GTextAlignmentLeft, GTextOverflowModeTrailingEllipsis);
-  ui_text(ctx, preview_for(s_m, bot), FONT_KEY_GOTHIC_14, GRect(tx, y + 24, tw, 18), GColorLightGray,
+  char preview[44];
+  preview_for(s_m, bot, preview, sizeof(preview));
+  ui_text(ctx, preview, FONT_KEY_GOTHIC_14, GRect(tx, y + 24, tw, 18), GColorLightGray,
           GTextAlignmentLeft, GTextOverflowModeTrailingEllipsis);
 }
 

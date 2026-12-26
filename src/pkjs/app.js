@@ -360,14 +360,26 @@ function createApp(env) {
 
   // Recover reply boundaries for a joined body by reading growing tails.
   // limit:1 is unambiguous; each larger limit reveals one older reply.
-  function reconstructTail(id, kind, targetBody, name, onProgress, cb, attempt, alive, fullWindow) {
+  // Stops immediately when the unpeeled prefix has no blank line (guaranteed
+  // single reply) or when the newest replies already fill the watch's 4 KB
+  // thread buffer (keeping the unpeeled prefix in snapshot for alignSnapshot).
+  function reconstructTail(id, kind, targetBody, name, onProgress, cb, attempt, alive, fullWindow, onRestart) {
     attempt = attempt || 0;
     var replies = [];
     var suffix = '';
+    var suffixBytes = 0;
     var limit = 1;
 
     function fail(res) { cb(res, null); }
     function live() { return !alive || alive(); }
+
+    function addOlder(text) {
+      var clean = R.cleanReply(text);
+      if (!clean) return;
+      replies.unshift(clean);
+      // Encoded record size: 1 role byte + UTF-8 text + 1 RS separator if not alone.
+      suffixBytes += 1 + U.byteLength(clean) + (replies.length > 1 ? 1 : 0);
+    }
 
     function finishOk() {
       cb({ ok: true }, { ok: true, name: name, body: targetBody, replies: replies });
@@ -378,6 +390,10 @@ function createApp(env) {
         // Keep the joined text in one bubble rather than splitting paragraphs.
         replies = targetBody ? [R.cleanReply(targetBody)] : [];
         finishOk();
+        return;
+      }
+      if (onRestart) {
+        onRestart(attempt + 1);
         return;
       }
       if (fullWindow) {
@@ -400,28 +416,47 @@ function createApp(env) {
 
         if (limit === 1) {
           if (targetBody === body) {
-            replies = [body];
-            if (onProgress) onProgress(replies);
+            addOlder(body);
+            if (onProgress) onProgress(replies.slice());
             finishOk();
             return;
           }
           if (R.peelSuffix(targetBody, body) === null) { restart(); return; }
-          replies = [body];
+          addOlder(body);
           suffix = body;
+          // Push the newest reply immediately for fast first paint; subsequent
+          // peeled replies arrive in one final transfer to avoid BLE churn.
+          if (onProgress && live()) onProgress(replies.slice());
         } else {
           if (body === suffix) { finishOk(); return; }
           var older = R.peelSuffix(body, suffix);
           if (older === null || !older) { restart(); return; }
-          replies.unshift(R.cleanReply(older));
+          addOlder(older);
           suffix = R.joinReplies(replies);
         }
 
-        if (onProgress && live()) onProgress(replies.slice());
         if (suffix === targetBody) { finishOk(); return; }
+
+        var rem = R.peelSuffix(targetBody, suffix);
+        if (rem === null) { restart(); return; }
+        if (!rem) { finishOk(); return; }
+        // If the remaining older prefix has no blank lines, it is guaranteed to
+        // be a single reply — no further network call needed.
+        if (rem.indexOf(R.JOIN) === -1) {
+          addOlder(rem);
+          finishOk();
+          return;
+        }
+        // If the newest replies already fill the watch's thread buffer, skip
+        // extra network calls for older history the watch cannot display, while
+        // keeping the prefix in snapshot so future polls still align cleanly.
+        if (fullWindow && suffixBytes >= P.THREAD_BYTES - 1) {
+          addOlder(rem);
+          finishOk();
+          return;
+        }
         if (limit >= READ_LIMIT - 1) {
-          var oldest = R.peelSuffix(targetBody, suffix);
-          if (oldest === null || !oldest) { restart(); return; }
-          replies.unshift(R.cleanReply(oldest));
+          addOlder(rem);
           finishOk();
           return;
         }
@@ -438,7 +473,8 @@ function createApp(env) {
     step();
   }
 
-  function finishAdded(id, kind, parsed, kept, addedBody, cb) {
+  function finishAdded(id, kind, parsed, kept, addedBody, cb, attempt) {
+    attempt = attempt || 0;
     addedBody = R.cleanReply(addedBody);
     if (!addedBody) {
       cb({ ok: true }, resultOf(parsed, kept));
@@ -450,10 +486,26 @@ function createApp(env) {
       cb({ ok: true }, resultOf(parsed, kept.concat([addedBody])));
       return;
     }
+    var isAlive = function () { return kind === 'poll' ? true : activeId === id; };
+    var onRestart = function (nextAttempt) {
+      readOnce(id, kind, READ_LIMIT, function (res2, parsed2) {
+        if (!isAlive()) return;
+        if (!parsed2) { cb(res2, null); return; }
+        var th = threadFor(id);
+        if (th.snapshot && th.baselineKnown) {
+          var aligned2 = R.alignSnapshot(th.snapshot, parsed2.body || '');
+          if (aligned2.aligned) {
+            finishAdded(id, kind, parsed2, aligned2.kept, aligned2.addedBody, cb, nextAttempt);
+            return;
+          }
+        }
+        reconstructTail(id, kind, parsed2.body || '', parsed2.name, null, cb, nextAttempt, isAlive, true);
+      });
+    };
     reconstructTail(id, kind, addedBody, parsed.name, null, function (res, tail) {
       if (!tail) { cb(res, null); return; }
       cb(res, resultOf(parsed, kept.concat(tail.replies)));
-    }, 0, function () { return kind === 'poll' ? true : activeId === id; }, false);
+    }, attempt, isAlive, false, onRestart);
   }
 
   function applyOpenReplies(th, replies) {
@@ -484,13 +536,19 @@ function createApp(env) {
       if (th.snapshot && th.baselineKnown) {
         var aligned = R.alignSnapshot(th.snapshot, parsed.body);
         if (aligned.aligned) {
-          finishAdded(id, kind, parsed, aligned.kept, aligned.addedBody, cb);
+          finishAdded(id, kind, parsed, aligned.kept, aligned.addedBody, cb, 0);
           return;
         }
       }
       if (parsed.replies) {
         if (onProgress) onProgress(parsed.replies);
         cb(res, resultOf(parsed, parsed.replies));
+        return;
+      }
+      // Pre-send only needs an exact baseline to diff against after sending;
+      // [parsed.body] aligns cleanly with alignSnapshot without up to 7 extra reads.
+      if (kind === 'presend') {
+        cb(res, resultOf(parsed, [parsed.body]));
         return;
       }
       reconstructTail(id, kind, parsed.body, parsed.name, onProgress, cb, 0, live, true);
@@ -698,6 +756,7 @@ function createApp(env) {
       }
     }, function (replies) {
       if (activeId !== id) return;
+      if (th.entries.some(function (e) { return e.role !== 'A'; })) return;
       T.setAgentReplies(th, replies);
       sendThread(id, false);
     });

@@ -58,11 +58,31 @@ static uint32_t s_geo_rev;
 static int s_geo_width;
 static bool s_geo_typing;
 static bool s_geo_valid;
+static bool s_waiting_reply;      // true after user sends, for haptic pulse on arrival
+static uint32_t s_seen_rev;       // last thread_rev positioned on screen
 
 static const char *s_pill_label_cache;
 static int s_pill_w_cache;
 static const char *s_bar_label_cache;
 static int s_bar_w_cache;
+
+static char s_color_id[ID_BYTES];
+static char s_color_name[NAME_BYTES];
+static GColor s_color_bg;
+static GColor s_color_fg;
+static bool s_color_valid;
+
+static void ensure_bot_colors(const char *name) {
+  if (s_color_valid && strncmp(s_color_id, s_bot_id, ID_BYTES) == 0 &&
+      strncmp(s_color_name, name, NAME_BYTES) == 0) {
+    return;
+  }
+  utf8_copy(s_color_id, ID_BYTES, s_bot_id);
+  utf8_copy(s_color_name, NAME_BYTES, name);
+  s_color_bg = ui_bot_color(s_bot_id, name);
+  s_color_fg = ui_bot_fg(s_bot_id, name);
+  s_color_valid = true;
+}
 
 static Layout layout_for(GRect b) {
   Layout l;
@@ -124,7 +144,19 @@ static void clamp_scroll(int view_w, const Layout *l) {
   int view = l->content_bottom - l->content_top;
   int max = s_geo_content_h - view;
   if (max < 0) max = 0;
-  if (s_stick_bottom) s_scroll = max;
+  bool rev_changed = thread_is_ours() && s_seen_rev != s_m->thread_rev;
+  if (rev_changed) s_seen_rev = s_m->thread_rev;
+  if (s_stick_bottom) {
+    // When a new multi-paragraph reply taller than the viewport arrives, land at
+    // its top so the user starts reading from paragraph 1 instead of the end.
+    if (rev_changed && s_geo_count > 0 && !s_geo_typing &&
+        s_m->msgs[s_geo_count - 1].role == 'A' && s_geo[s_geo_count - 1].h > view - 8) {
+      s_scroll = s_geo[s_geo_count - 1].y - 4;
+      s_stick_bottom = false;
+    } else {
+      s_scroll = max;
+    }
+  }
   if (s_scroll > max) s_scroll = max;
   if (s_scroll < 0) s_scroll = 0;
 }
@@ -146,6 +178,7 @@ static const char *status_label(void) {
 static void draw_header(GContext *ctx, GRect b) {
   const Bot *bot = current_bot();
   const char *name = bot ? bot->name : "Grok Bot";
+  ensure_bot_colors(name);
   ui_bot_avatar(ctx, GPoint(20, 16), 11, s_bot_id, name, false);
 
   const char *st = status_label();
@@ -161,8 +194,8 @@ static void draw_header(GContext *ctx, GRect b) {
   bool warn = comm_connected() && s_m->chat_state == CHAT_UNCERTAIN;
   GColor pill_fg = GColorLightGray;
   if (accent) {
-    ui_fill_round(ctx, pill, 8, ui_bot_color(s_bot_id, name));
-    pill_fg = ui_bot_fg(s_bot_id, name);
+    ui_fill_round(ctx, pill, 8, s_color_bg);
+    pill_fg = s_color_fg;
   } else if (warn) {
     ui_fill_round(ctx, pill, 8, GColorWhite);
     pill_fg = GColorBlack;
@@ -204,10 +237,10 @@ static void draw_bubble(GContext *ctx, GRect b, const ThreadMsg *msg, const Bubb
 
 static void draw_typing(GContext *ctx, int y) {
   const Bot *bot = current_bot();
-  const char *name = bot ? bot->name : "Grok Bot";
+  ensure_bot_colors(bot ? bot->name : "Grok Bot");
   GRect r = GRect(8, y, 46, 24);
   ui_fill_round(ctx, r, 8, GColorDarkGray);
-  graphics_context_set_fill_color(ctx, ui_bot_color(s_bot_id, name));
+  graphics_context_set_fill_color(ctx, s_color_bg);
   for (int i = 0; i < 3; i++) graphics_fill_circle(ctx, GPoint(19 + i * 12, y + 12), 3);
 }
 
@@ -215,6 +248,7 @@ static void draw_messages(GContext *ctx, GRect b, GRect full, const Layout *l) {
   clamp_scroll(b.size.w, l);
   int clip_top = l->content_top;
   int clip_bottom = l->content_bottom;
+  int view = clip_bottom - clip_top;
   int count = s_geo_count;
   if (count == 0 && !s_geo_typing) {
     const char *hint = s_m->note[0] && thread_is_ours() ? s_m->note : "Press SELECT and speak to send a message.";
@@ -236,6 +270,18 @@ static void draw_messages(GContext *ctx, GRect b, GRect full, const Layout *l) {
   graphics_context_set_fill_color(ctx, GColorBlack);
   graphics_fill_rect(ctx, GRect(0, 0, b.size.w, clip_top), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(0, clip_bottom, b.size.w, full.size.h - clip_bottom), 0, GCornerNone);
+
+  // Subtle right-edge scroll indicator for multi-screen threads and long replies.
+  if (s_geo_content_h > view && view > 16) {
+    int max_scroll = s_geo_content_h - view;
+    int track_h = view - 6;
+    int thumb_h = (track_h * view) / s_geo_content_h;
+    if (thumb_h < 10) thumb_h = 10;
+    if (thumb_h > track_h) thumb_h = track_h;
+    int thumb_y = clip_top + 3 + (int)(((int64_t)(track_h - thumb_h) * s_scroll) / max_scroll);
+    graphics_context_set_fill_color(ctx, GColorLightGray);
+    graphics_fill_rect(ctx, GRect(b.size.w - 3, thumb_y, 2, thumb_h), 1, GCornersAll);
+  }
 }
 
 static void draw_bar(GContext *ctx, GRect b, const Layout *l) {
@@ -341,6 +387,7 @@ static void submit_text(const char *text) {
   s_m->chat_state = CHAT_SENDING;
   s_m->note[0] = '\0';
   s_stick_bottom = true;
+  s_waiting_reply = true;
   layer_mark_dirty(s_layer);
 }
 
@@ -507,6 +554,8 @@ static void win_unload(Window *w) {
   layer_destroy(s_layer);
   s_layer = NULL;
   s_geo_valid = false;
+  s_color_valid = false;
+  s_waiting_reply = false;
   if (s_bot_id[0]) {
     comm_send_leave();
     s_bot_id[0] = '\0';
@@ -533,6 +582,9 @@ void chat_window_open(Model *m, const char *bot_id) {
   s_scroll = 0;
   s_stick_bottom = true;
   s_geo_valid = false;
+  s_color_valid = false;
+  s_waiting_reply = (m->chat_state == CHAT_SENDING || m->chat_state == CHAT_THINKING);
+  s_seen_rev = m->thread_rev - 1;
   if (!s_win) {
     s_win = window_create();
     window_set_background_color(s_win, GColorBlack);
@@ -544,6 +596,16 @@ void chat_window_open(Model *m, const char *bot_id) {
 }
 
 void chat_window_refresh(void) {
+  if (s_waiting_reply && s_m && thread_is_ours()) {
+    if (s_m->chat_state == CHAT_ONLINE && s_m->msg_count > 0 &&
+        s_m->msgs[s_m->msg_count - 1].role == 'A') {
+      s_waiting_reply = false;
+      vibes_short_pulse();
+    } else if (s_m->chat_state == CHAT_ERROR || s_m->chat_state == CHAT_NO_REPLY ||
+               s_m->chat_state == CHAT_UNCERTAIN) {
+      s_waiting_reply = false;
+    }
+  }
   if (s_layer) layer_mark_dirty(s_layer);
 }
 

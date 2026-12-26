@@ -44,10 +44,10 @@ and **No phone** (shown when the phone is disconnected and no bots are cached).
 
 ## Architecture
 
-- **Watch (C, `src/c/`)**: `home_window` (bot list and setup screens), `chat_window` (thread,
-  status pill, mic bar, options menu, dictation), `model` (bot list, thread, persistent cache),
-  `thread` (thread encoding and chunk reassembly), `comm` (AppMessage, 1536 B inbox / 1024 B outbox),
-  `utf8` (bounds-checked, UTF-8-safe copies).
+- **Watch (C, `src/c/`)**: `home_window` (bot list, color badges, and setup screens), `chat_window` (cached bubble layout,
+  scroll indicator, haptic reply pulse, status pill, mic bar, options menu, dictation), `bot_icon` (deterministic vector icons and 64-color palette),
+  `model` (bot list, thread, persistent cache), `thread` (thread encoding and chunk reassembly),
+  `comm` (AppMessage, 1024 B inbox / 768 B outbox), `utf8` (bounds-checked, UTF-8-safe copies).
 - **Phone (PKJS, `src/pkjs/`)**: subscribes to the plugin sources `agent/configured` and
   `agent/chats`, forwards the bot list to the watch, and maps watch requests to the plugin actions
   `send_to_agent` and `read_grok_bot`. Every action is routed by the bot's `instanceId`.

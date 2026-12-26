@@ -340,7 +340,7 @@ static bool agent_eq(const char *hbuf, const Rec *held, const char *src, const R
 }
 
 // True if held agents [begin, end) joined with "\n\n" equal the incoming reply.
-static bool join_eq(const char *hbuf, const Rec *held, const int *agent_idx, int begin, int end,
+static bool join_eq(const char *hbuf, const Rec *held, const uint8_t *agent_idx, int begin, int end,
                     const char *src, const Rec *in) {
   size_t pos = 0;
   int k;
@@ -365,15 +365,15 @@ static bool try_regroup_split_replies(Model *m, const char *src, const Rec *held
   }
   if (ni == 0 || nh == 0) return false;
 
-  int agent_idx[MERGE_MAX_RECS];
+  uint8_t agent_idx[MERGE_MAX_RECS];
   int na = 0;
   for (i = 0; i < nh; i++) {
-    if (held[i].role == 'A') agent_idx[na++] = i;
+    if (held[i].role == 'A') agent_idx[na++] = (uint8_t)i;
   }
   if (na == 0) return false;
 
-  int starts[MERGE_MAX_RECS];
-  int ends[MERGE_MAX_RECS];
+  uint8_t starts[MERGE_MAX_RECS];
+  uint8_t ends[MERGE_MAX_RECS];
   int drop = -1;
   int matched = 0;
   bool regrouped = false;
@@ -396,8 +396,8 @@ static bool try_regroup_split_replies(Model *m, const char *src, const Rec *held
         did_join = true;
       }
       if (nmatch >= MERGE_MAX_RECS) { ok = false; break; }
-      starts[nmatch] = begin;
-      ends[nmatch] = h;
+      starts[nmatch] = (uint8_t)begin;
+      ends[nmatch] = (uint8_t)h;
       nmatch++;
     }
     if (ok && nmatch > 0 && h == na && did_join) {
@@ -414,25 +414,20 @@ static bool try_regroup_split_replies(Model *m, const char *src, const Rec *held
   size_t p = 0;
   int ai = 0;
   int group = 0;
+  int skip_until = 0;
   for (i = 0; i < nh; i++) {
     char role = held[i].role;
     const char *text = m->thread_buf + held[i].off;
     uint16_t tlen = held[i].len;
     if (role == 'A') {
-      if (ai < drop) { ai++; continue; }
+      if (ai < drop || ai < skip_until) { ai++; continue; }
       if (group < matched && ai == starts[group]) {
         text = src + in[group].off;
         tlen = in[group].len;
-        int last = ends[group] - 1;
-        ai++;
-        while (ai <= last && i + 1 < nh && held[i + 1].role == 'A') {
-          i++;
-          ai++;
-        }
+        skip_until = ends[group];
         group++;
-      } else {
-        ai++;
       }
+      ai++;
     }
     size_t need = (size_t)tlen + 1 + (p > 0 ? 1 : 0);
     if (p + need > THREAD_BYTES - 1) break;
