@@ -6,9 +6,16 @@
 //   "<bot name> has no replies yet."
 // The bot name is the plugin's own name for the bot, which can differ from the
 // nickname shown in agent/chats, so the prefix is detected, not assumed.
+//
+// The plugin joins assistant messages with "\n\n", and a single message may
+// itself contain blank lines. Splitting the joined body on blank lines would
+// therefore break one multi-paragraph reply into several watch bubbles.
+// parseRead returns the joined body; reply boundaries are recovered with
+// limit:1 reads (unambiguous) or by aligning against a known snapshot.
 'use strict';
 
 var NO_REPLIES_SUFFIX = ' has no replies yet.';
+var JOIN = '\n\n';
 
 function stripControls(s) {
   // Drop C0 controls except \n and \t, and DEL (includes our record separator).
@@ -17,17 +24,23 @@ function stripControls(s) {
   });
 }
 
+function cleanReply(s) {
+  return stripControls(String(s || '')).trim();
+}
+
 /**
- * @returns {{ ok: boolean, name: string|null, replies: string[] }}
+ * @returns {{ ok: boolean, name: string|null, body: string, replies: string[]|null }}
+ * replies is [] for the no-replies state, [body] when the body has no blank
+ * line (one unambiguous reply), otherwise null: the caller must reconstruct.
  */
 function parseRead(text, knownNames) {
-  if (typeof text !== 'string') return { ok: false, name: null, replies: [] };
+  if (typeof text !== 'string') return { ok: false, name: null, body: '', replies: [] };
   var t = text.replace(/\r\n?/g, '\n').trim();
-  if (!t) return { ok: false, name: null, replies: [] };
+  if (!t) return { ok: false, name: null, body: '', replies: [] };
 
   if (t.length > NO_REPLIES_SUFFIX.length &&
       t.slice(-NO_REPLIES_SUFFIX.length) === NO_REPLIES_SUFFIX && t.indexOf('\n') === -1) {
-    return { ok: true, name: t.slice(0, -NO_REPLIES_SUFFIX.length), replies: [] };
+    return { ok: true, name: t.slice(0, -NO_REPLIES_SUFFIX.length), body: '', replies: [] };
   }
 
   var names = (knownNames || []).filter(function (n) { return typeof n === 'string' && n.length > 0; });
@@ -56,15 +69,62 @@ function parseRead(text, knownNames) {
     }
   }
 
-  var replies = body.split(/\n\n+/).map(function (r) { return stripControls(r).trim(); })
-    .filter(function (r) { return r.length > 0; });
-  return { ok: true, name: name, replies: replies };
+  body = cleanReply(body);
+  if (!body) return { ok: true, name: name, body: '', replies: [] };
+  var replies = body.indexOf(JOIN) === -1 ? [body] : null;
+  return { ok: true, name: name, body: body, replies: replies };
 }
 
 function sameList(a, b) {
   if (a.length !== b.length) return false;
   for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+function joinReplies(replies) {
+  return (replies || []).join(JOIN);
+}
+
+/**
+ * If `body` ends with `suffix` as a whole reply (or equals it), return the
+ * older prefix. Otherwise null: a new reply arrived between reads, or the
+ * suffix is not aligned on a join boundary.
+ */
+function peelSuffix(body, suffix) {
+  body = body || '';
+  suffix = suffix || '';
+  if (!suffix) return body;
+  if (body === suffix) return '';
+  var tail = JOIN + suffix;
+  if (body.length > tail.length && body.slice(-tail.length) === tail) {
+    return body.slice(0, body.length - tail.length);
+  }
+  return null;
+}
+
+/**
+ * Align a previously reconstructed reply window with a newly joined body.
+ * Handles append and the sliding window used by read_grok_bot({ limit }).
+ * @returns {{ aligned: boolean, kept: string[], addedBody: string }}
+ */
+function alignSnapshot(prevReplies, newBody) {
+  prevReplies = prevReplies || [];
+  newBody = newBody || '';
+  if (!newBody) {
+    return { aligned: prevReplies.length === 0, kept: [], addedBody: '' };
+  }
+  if (prevReplies.length === 0) {
+    return { aligned: false, kept: [], addedBody: newBody };
+  }
+  for (var k = 0; k <= prevReplies.length; k++) {
+    var kept = prevReplies.slice(k);
+    var prefix = joinReplies(kept);
+    if (prefix === newBody) return { aligned: true, kept: kept, addedBody: '' };
+    if (prefix && newBody.indexOf(prefix + JOIN) === 0) {
+      return { aligned: true, kept: kept, addedBody: newBody.slice(prefix.length + JOIN.length) };
+    }
+  }
+  return { aligned: false, kept: [], addedBody: newBody };
 }
 
 /**
@@ -90,4 +150,13 @@ function newReplies(before, after) {
   return after.slice();
 }
 
-module.exports = { parseRead: parseRead, newReplies: newReplies, stripControls: stripControls };
+module.exports = {
+  parseRead: parseRead,
+  newReplies: newReplies,
+  stripControls: stripControls,
+  cleanReply: cleanReply,
+  joinReplies: joinReplies,
+  peelSuffix: peelSuffix,
+  alignSnapshot: alignSnapshot,
+  JOIN: JOIN
+};

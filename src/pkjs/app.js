@@ -331,16 +331,16 @@ function createApp(env) {
       .map(function (e) { return e.text; });
   }
 
-  function readBot(id, kind, cb) {
-    // Share an in-flight read for the same bot instead of issuing a second
-    // back-to-back EnsureSandBox + tail round trip.
-    if (activeJob && activeJob.action === 'read_grok_bot' && activeJob.id === id) {
+  function readOnce(id, kind, limit, cb) {
+    limit = Math.max(1, Math.min(READ_LIMIT, limit || READ_LIMIT));
+    if (activeJob && activeJob.action === 'read_grok_bot' && activeJob.id === id &&
+        activeJob.args && activeJob.args.limit === limit) {
       activeJob.cbs.push(cb);
       return;
     }
     for (var i = 0; i < actionQueue.length; i++) {
       var qj = actionQueue[i];
-      if (qj.action === 'read_grok_bot' && qj.id === id) {
+      if (qj.action === 'read_grok_bot' && qj.id === id && qj.args && qj.args.limit === limit) {
         qj.cbs.push(cb);
         if (jobPriority(kind) < jobPriority(qj.kind)) {
           qj.kind = kind;
@@ -350,8 +350,151 @@ function createApp(env) {
         return;
       }
     }
-    enqueueJob({ action: 'read_grok_bot', args: { chat_id: id, limit: READ_LIMIT },
+    enqueueJob({ action: 'read_grok_bot', args: { chat_id: id, limit: limit },
                  kind: kind, id: id, cbs: [cb] });
+  }
+
+  function resultOf(parsed, replies) {
+    return { ok: true, name: parsed.name, body: parsed.body || R.joinReplies(replies), replies: replies };
+  }
+
+  // Recover reply boundaries for a joined body by reading growing tails.
+  // limit:1 is unambiguous; each larger limit reveals one older reply.
+  function reconstructTail(id, kind, targetBody, name, onProgress, cb, attempt, alive, fullWindow) {
+    attempt = attempt || 0;
+    var replies = [];
+    var suffix = '';
+    var limit = 1;
+
+    function fail(res) { cb(res, null); }
+    function live() { return !alive || alive(); }
+
+    function finishOk() {
+      cb({ ok: true }, { ok: true, name: name, body: targetBody, replies: replies });
+    }
+
+    function restart() {
+      if (attempt >= 2) {
+        // Keep the joined text in one bubble rather than splitting paragraphs.
+        replies = targetBody ? [R.cleanReply(targetBody)] : [];
+        finishOk();
+        return;
+      }
+      if (fullWindow) {
+        readOnce(id, kind, READ_LIMIT, function (res, parsed) {
+          if (!live()) return;
+          if (!parsed) { fail(res); return; }
+          reconstructTail(id, kind, parsed.body || '', parsed.name, onProgress, cb, attempt + 1, alive, true);
+        });
+        return;
+      }
+      reconstructTail(id, kind, targetBody, name, onProgress, cb, attempt + 1, alive, false);
+    }
+
+    function step() {
+      readOnce(id, kind, limit, function (res, parsed) {
+        if (!live()) return;
+        if (!parsed) { fail(res); return; }
+        var body = parsed.body || '';
+        if (!body) { replies = []; finishOk(); return; }
+
+        if (limit === 1) {
+          if (targetBody === body) {
+            replies = [body];
+            if (onProgress) onProgress(replies);
+            finishOk();
+            return;
+          }
+          if (R.peelSuffix(targetBody, body) === null) { restart(); return; }
+          replies = [body];
+          suffix = body;
+        } else {
+          if (body === suffix) { finishOk(); return; }
+          var older = R.peelSuffix(body, suffix);
+          if (older === null || !older) { restart(); return; }
+          replies.unshift(R.cleanReply(older));
+          suffix = R.joinReplies(replies);
+        }
+
+        if (onProgress && live()) onProgress(replies.slice());
+        if (suffix === targetBody) { finishOk(); return; }
+        if (limit >= READ_LIMIT - 1) {
+          var oldest = R.peelSuffix(targetBody, suffix);
+          if (oldest === null || !oldest) { restart(); return; }
+          replies.unshift(R.cleanReply(oldest));
+          finishOk();
+          return;
+        }
+        limit++;
+        step();
+      });
+    }
+
+    if (!targetBody) {
+      replies = [];
+      finishOk();
+      return;
+    }
+    step();
+  }
+
+  function finishAdded(id, kind, parsed, kept, addedBody, cb) {
+    addedBody = R.cleanReply(addedBody);
+    if (!addedBody) {
+      cb({ ok: true }, resultOf(parsed, kept));
+      return;
+    }
+    // After a watch send, every newly arrived chunk belongs to the new reply.
+    // One plugin read, no extra round trip on the poll hot path.
+    if (kind === 'poll' || addedBody.indexOf(R.JOIN) === -1) {
+      cb({ ok: true }, resultOf(parsed, kept.concat([addedBody])));
+      return;
+    }
+    reconstructTail(id, kind, addedBody, parsed.name, null, function (res, tail) {
+      if (!tail) { cb(res, null); return; }
+      cb(res, resultOf(parsed, kept.concat(tail.replies)));
+    }, 0, function () { return kind === 'poll' ? true : activeId === id; }, false);
+  }
+
+  function applyOpenReplies(th, replies) {
+    var shown = agentTexts(th);
+    var hasOther = th.entries.some(function (e) { return e.role !== 'A'; });
+    var progressive = !hasOther && (shown.length === 0 || (
+      shown.length <= replies.length &&
+      shown.every(function (t, i) { return t === replies[replies.length - shown.length + i]; })
+    ));
+    if (progressive) T.setAgentReplies(th, replies);
+    else T.syncAgentReplies(th, replies);
+  }
+
+  function fetchReplies(id, kind, cb, onProgress) {
+    var th = threadFor(id);
+    function live() {
+      if (kind === 'poll') return true;
+      if (kind === 'presend') return true;
+      return activeId === id;
+    }
+    readOnce(id, kind, READ_LIMIT, function (res, parsed) {
+      if (!live()) return;
+      if (!parsed) { cb(res, null); return; }
+      if (!parsed.body) {
+        cb(res, resultOf(parsed, []));
+        return;
+      }
+      if (th.snapshot && th.baselineKnown) {
+        var aligned = R.alignSnapshot(th.snapshot, parsed.body);
+        if (aligned.aligned) {
+          finishAdded(id, kind, parsed, aligned.kept, aligned.addedBody, cb);
+          return;
+        }
+      }
+      if (parsed.replies) {
+        if (onProgress) onProgress(parsed.replies);
+        cb(res, resultOf(parsed, parsed.replies));
+        return;
+      }
+      reconstructTail(id, kind, parsed.body, parsed.name, onProgress, cb, 0, live, true);
+    });
   }
 
   // ---------- watch updates ----------
@@ -429,7 +572,7 @@ function createApp(env) {
 
   function doPoll(p) {
     if (!pollAlive(p)) return;
-    readBot(p.id, 'poll', function (res, parsed) {
+    fetchReplies(p.id, 'poll', function (res, parsed) {
       if (!pollAlive(p)) return;
       var th = threadFor(p.id);
       var t = now();
@@ -514,10 +657,11 @@ function createApp(env) {
     if (th.entries.length > 0 || th.state !== P.CHAT_ONLINE) {
       sendThread(id, true);
     }
-    readBot(id, 'open', function (res, parsed) {
+    fetchReplies(id, 'open', function (res, parsed) {
+      if (activeId !== id) return;
       if (parsed) {
         var fresh = (th.pending && th.snapshot) ? R.newReplies(th.snapshot, parsed.replies) : [];
-        T.syncAgentReplies(th, parsed.replies);
+        applyOpenReplies(th, parsed.replies);
         if (!th.pending || fresh.length > 0) {
           th.snapshot = parsed.replies;
           th.snapshotOk = true;
@@ -552,6 +696,10 @@ function createApp(env) {
       } else if (th.entries.length === 0 && th.state !== P.CHAT_SENDING && th.state !== P.CHAT_THINKING) {
         setState(id, P.CHAT_ERROR, 'Could not load replies');
       }
+    }, function (replies) {
+      if (activeId !== id) return;
+      T.setAgentReplies(th, replies);
+      sendThread(id, false);
     });
   }
 
@@ -617,7 +765,7 @@ function createApp(env) {
     } else {
       th.state = P.CHAT_SENDING;
       sendState(id);
-      readBot(id, 'presend', function (res, parsed) {
+      fetchReplies(id, 'presend', function (res, parsed) {
         if (parsed) {
           doSend(parsed.replies, true);
           return;
@@ -644,7 +792,8 @@ function createApp(env) {
       lastThreadSig = null;
     }
     var th = threadFor(id);
-    readBot(id, 'check', function (res, parsed) {
+    fetchReplies(id, 'check', function (res, parsed) {
+      if (activeId !== id) return;
       if (!parsed) {
         if (res.code === 'AUTH_REQUIRED') {
           configured = { ready: false, text: 'Sign in in settings' };

@@ -12,7 +12,7 @@ var BOTS = [
     'Done. I moved the design review to Thursday at 15:00 and told the team.'
   ] },
   { id: 'demo-research', name: 'Research', replies: [
-    'The Pebble Time 2 has a 200 x 228 color e-paper display and a microphone.'
+    'The Pebble Time 2 has a 200 x 228 color e-paper display and a microphone.\n\nIt also has four buttons, a touchscreen, and about two weeks of battery life in typical use.'
   ] },
   { id: 'demo-slow', name: 'Planner', replies: [] },
   { id: 'demo-relay', name: 'Relay', replies: [
