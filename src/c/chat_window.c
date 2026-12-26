@@ -289,14 +289,11 @@ static void draw_bar(GContext *ctx, GRect b, const Layout *l) {
   bool enabled = comm_connected();
   ui_fill_round(ctx, bar, 8, enabled ? GColorWhite : GColorDarkGray);
   GColor fg = enabled ? GColorBlack : GColorLightGray;
-  const char *label;
-#ifdef GROKBOT_DEMO
-  label = "SELECT  Send demo";
-#else
-  label = enabled ? "SELECT  Talk" : "No phone";
-#endif
+  const char *label = enabled ? "Press Select to talk" : "No phone";
   if (label != s_bar_label_cache) {
-    GSize ls = ui_measure(label, FONT_KEY_GOTHIC_18_BOLD, 160);
+    // Measure against the full bar width so a longer label is not wrapped or
+    // clipped by an artificially small layout box.
+    GSize ls = ui_measure(label, FONT_KEY_GOTHIC_18_BOLD, bar.size.w);
     s_bar_w_cache = ls.w;
     s_bar_label_cache = label;
   }
