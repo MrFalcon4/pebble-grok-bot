@@ -45,11 +45,11 @@ static const char *preview_for(const Model *m, const Bot *b) {
 static void draw_header(GContext *ctx, GRect b) {
   ui_text(ctx, "Grok Bot", FONT_KEY_GOTHIC_24_BOLD, GRect(10, -4, 140, 30), GColorWhite,
           GTextAlignmentLeft, GTextOverflowModeTrailingEllipsis);
-  // Status dot: white = connected, hollow = waiting, gray = problem
+  // Status dot: mint = connected, hollow = waiting, gray = problem
   GPoint dot = GPoint(b.size.w - 18, 15);
   bool phone = comm_connected();
   if (phone && s_m->link == LINK_OK && !s_m->from_cache) {
-    graphics_context_set_fill_color(ctx, GColorWhite);
+    graphics_context_set_fill_color(ctx, GColorMediumAquamarine);
     graphics_fill_circle(ctx, dot, 4);
   } else if (phone && (s_m->link == LINK_LOADING || s_m->from_cache)) {
     graphics_context_set_stroke_color(ctx, GColorWhite);
@@ -66,7 +66,7 @@ static void draw_header(GContext *ctx, GRect b) {
 
 static void draw_setup(GContext *ctx, GRect b, const char *title, const char *body) {
   int top = LIST_TOP + 18;
-  ui_avatar(ctx, GPoint(b.size.w / 2, top + 22), 22, "G", false);
+  ui_grok_emblem(ctx, GPoint(b.size.w / 2, top + 22), 22);
   ui_text(ctx, title, FONT_KEY_GOTHIC_24_BOLD, GRect(8, top + 50, b.size.w - 16, 32), GColorWhite,
           GTextAlignmentCenter, GTextOverflowModeTrailingEllipsis);
   ui_text(ctx, body, FONT_KEY_GOTHIC_18, GRect(12, top + 84, b.size.w - 24, b.size.h - top - 86),
@@ -79,10 +79,10 @@ static void draw_row(GContext *ctx, GRect b, int i, int y) {
   GRect card = GRect(6, y + 3, b.size.w - 12, ROW_H - 6);
   if (sel) {
     ui_fill_round(ctx, card, 8, GColorDarkGray);
-    graphics_context_set_stroke_color(ctx, GColorWhite);
+    graphics_context_set_stroke_color(ctx, ui_bot_color(bot->id, bot->name));
     graphics_draw_round_rect(ctx, card, 8);
   }
-  ui_avatar(ctx, GPoint(card.origin.x + 22, y + ROW_H / 2), 15, bot->name, false);
+  ui_bot_avatar(ctx, GPoint(card.origin.x + 22, y + ROW_H / 2), 15, bot->id, bot->name, sel);
   int tx = card.origin.x + 44;
   int tw = card.size.w - 50;
   ui_text(ctx, bot->name, FONT_KEY_GOTHIC_18_BOLD, GRect(tx, y + 2, tw, 24), GColorWhite,
