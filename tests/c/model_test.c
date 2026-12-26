@@ -288,6 +288,95 @@ static void test_merge(void) {
   merge(r, "bot-a", "Ahi there\x1e" "Asee you\x1e" "Anew one");
   dump(r, d, sizeof(d));
   CHECK(strcmp(d, "U:hello|A:hi there|U:bye|A:see you|A:new one") == 0);
+  // Cached bots are preserved if the phone sends transient LINK_LOADING.
+  const char *ids2[] = { "bot-a", "bot-b" };
+  const char *names2[] = { "Atlas", "Research" };
+  load_bots(m, ids2, names2, 2);
+  CHECK(model_bots_commit(m));
+  CHECK(m->count == 2);
+  model_bots_begin(m, LINK_LOADING, 0);
+  CHECK(!model_bots_commit(m));
+  CHECK(m->count == 2 && m->from_cache && strcmp(m->bots[0].id, "bot-a") == 0);
+
+  // Thread > THREAD_STORE_BYTES (2048 B): model_flush persists newest records on a
+  // record boundary WITHOUT mutating the live in-memory thread buffer.
+  wipe_persist();
+  model_clear_thread(m);
+  static char big_enc[THREAD_BYTES];
+  size_t bp = 0;
+  for (int i = 0; i < 12; i++) {
+    if (i) big_enc[bp++] = THREAD_RS;
+    bp += (size_t)snprintf(big_enc + bp, sizeof(big_enc) - bp, "Amsg%02d_", i);
+    for (int j = 0; j < 240 && bp < sizeof(big_enc) - 1; j++) big_enc[bp++] = 'z';
+  }
+  big_enc[bp] = '\0';
+  model_set_thread(m, "bot-a", big_enc, bp);
+  CHECK(m->thread_len > 2048 && m->msg_count == 12);
+  size_t live_len_before = m->thread_len;
+  uint32_t rev_before = m->thread_rev;
+  model_flush(m);
+  CHECK(m->thread_len == live_len_before && m->msg_count == 12 && m->thread_rev == rev_before);
+
+  Model *restored = calloc(1, sizeof(Model));
+  model_init(restored);
+  model_load(restored);
+  CHECK(restored->msg_count > 0 && restored->msg_count < 12);
+  CHECK(strncmp(restored->msgs[0].text, "msg", 3) == 0);
+  CHECK(strncmp(restored->msgs[restored->msg_count - 1].text, "msg11_", 6) == 0);
+
+  // Shrinking the thread deletes unused trailing thread chunk keys in persist store.
+  set(m, "bot-a", "Ashort");
+  model_flush(m);
+  CHECK(g_persist[31].used);
+  CHECK(!g_persist[32].used && !g_persist[38].used);
+
+  // Local user eviction drops only the minimum oldest records on a NUL-separated buffer.
+  model_clear_thread(m);
+  char rec400[401];
+  memset(rec400, 'q', 400);
+  rec400[400] = '\0';
+  for (int i = 0; i < 12; i++) {
+    rec400[0] = (char)('a' + i);
+    model_add_local_user(m, rec400);
+  }
+  // 4095 / 402 = 10 records fit; only 2 oldest should be evicted, not the whole thread!
+  CHECK(m->msg_count == 10);
+  CHECK(m->msgs[0].text[0] == 'c' && m->msgs[9].text[0] == 'l');
+
+  // Merge with k == 0 causing eviction must not dereference shifted held pointers.
+  model_clear_thread(m);
+  for (int i = 0; i < 9; i++) {
+    rec400[0] = (char)('A' + i);
+    model_add_local_user(m, rec400);
+  }
+  static char inc_buf[1000];
+  size_t ip = 0;
+  inc_buf[ip++] = 'A';
+  for (int j = 0; j < 400; j++) inc_buf[ip++] = '1';
+  inc_buf[ip++] = THREAD_RS;
+  inc_buf[ip++] = 'A';
+  for (int j = 0; j < 400; j++) inc_buf[ip++] = '2';
+  inc_buf[ip] = '\0';
+  strcpy(m->thread_id, "bot-a");
+  model_merge_thread(m, "bot-a", inc_buf, ip);
+  CHECK(m->msg_count >= 9 && m->msgs[m->msg_count - 1].text[0] == '2');
+  CHECK(m->msgs[m->msg_count - 2].text[0] == '1');
+
+  // Selective dirty flush: marking only META does not overwrite bot keys.
+  wipe_persist();
+  model_init(restored);
+  load_bots(restored, ids2, names2, 2);
+  model_bots_commit(restored);
+  model_flush(restored);
+  CHECK(g_persist[10].used);
+  g_persist[10].data[0] ^= 0xFF;  // sentinel mutation in mock flash
+  strcpy(restored->last_id, "bot-b");
+  model_mark_dirty_flags(restored, MODEL_DIRTY_META);
+  model_flush(restored);
+  // Bot slot 10 was untouched because only META was dirty.
+  CHECK(g_persist[10].data[0] == (uint8_t)('b' ^ 0xFF));
+
+  free(restored);
   free(r);
   free(m);
 }

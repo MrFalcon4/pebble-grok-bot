@@ -30,17 +30,26 @@ typedef struct {
   size_t thread_len;
   ThreadMsg msgs[MAX_MSGS];
   int msg_count;
+  uint32_t thread_rev;      // incremented whenever msgs/thread_buf change
   int chat_state;
   char note[NOTE_BYTES];
   ThreadRx rx;
 
   bool dirty;
+  uint8_t dirty_mask;
 } Model;
+
+#define MODEL_DIRTY_META   (1u << 0)
+#define MODEL_DIRTY_BOTS   (1u << 1)
+#define MODEL_DIRTY_THREAD (1u << 2)
+#define MODEL_DIRTY_ALL    (MODEL_DIRTY_META | MODEL_DIRTY_BOTS | MODEL_DIRTY_THREAD)
 
 void model_init(Model *m);
 void model_load(Model *m);
 void model_mark_dirty(Model *m);
-void model_flush(Model *m);          // write if dirty
+void model_mark_dirty_flags(Model *m, uint8_t flags);
+bool model_is_dirty(const Model *m);
+void model_flush(Model *m);          // write only dirty sections
 
 // Bot list transfer
 void model_bots_begin(Model *m, int link, int total);

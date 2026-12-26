@@ -44,15 +44,28 @@ function truncateBytes(str, maxBytes) {
 /** Split str into pieces of at most maxBytes UTF-8 bytes, on character boundaries. */
 function chunkBytes(str, maxBytes) {
   if (!(maxBytes >= 4)) throw new Error('maxBytes must be >= 4');
+  if (str.length === 0) return [''];
   var out = [];
-  var rest = str;
-  while (byteLength(rest) > maxBytes) {
-    var piece = truncateBytes(rest, maxBytes);
-    if (piece.length === 0) break;
-    out.push(piece);
-    rest = rest.slice(piece.length);
+  var start = 0;
+  var n = 0;
+  var i = 0;
+  while (i < str.length) {
+    var c = str.charCodeAt(i);
+    var units = 1;
+    var bytes = cpBytes(c);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+      var d = str.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) { units = 2; bytes = 4; }
+    }
+    if (n + bytes > maxBytes) {
+      out.push(str.slice(start, i));
+      start = i;
+      n = 0;
+    }
+    n += bytes;
+    i += units;
   }
-  out.push(rest);
+  out.push(str.slice(start));
   return out;
 }
 

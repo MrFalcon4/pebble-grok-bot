@@ -1,14 +1,16 @@
-// Outbound AppMessage queue: one message in flight, retried on nack.
+// Outbound AppMessage queue: one message in flight, retried on nack or timeout.
 // A failed message is retried up to MAX_TRIES, then dropped so the queue
 // never stalls. Callers that need delivery confirmation pass onDone.
 'use strict';
 
-var MAX_TRIES = 3;
-var RETRY_MS = [300, 700];
+var MAX_TRIES = 4;
+var RETRY_MS = [250, 600, 1200];
+var SEND_TIMEOUT_MS = 5000;
 
-function createSender(sendFn, schedule, log) {
+function createSender(sendFn, schedule, log, cancel) {
   var q = [];
   var busy = false;
+  var cancelFn = cancel || (schedule === setTimeout ? clearTimeout : null);
 
   function pump() {
     if (busy || q.length === 0) return;
@@ -16,9 +18,11 @@ function createSender(sendFn, schedule, log) {
     busy = true;
     item.tries++;
     var settled = false;
+    var timer = null;
     function finish(ok) {
       if (settled) return;
       settled = true;
+      if (timer !== null && cancelFn) { cancelFn(timer); timer = null; }
       busy = false;
       if (ok) {
         q.shift();
@@ -32,6 +36,12 @@ function createSender(sendFn, schedule, log) {
         if (item.onDone) item.onDone(false);
         pump();
       }
+    }
+    if (cancelFn) {
+      timer = schedule(function () {
+        timer = null;
+        finish(false);
+      }, SEND_TIMEOUT_MS);
     }
     try {
       sendFn(item.msg, function () { finish(true); }, function () { finish(false); });
@@ -50,4 +60,4 @@ function createSender(sendFn, schedule, log) {
   };
 }
 
-module.exports = { createSender: createSender };
+module.exports = { createSender: createSender, SEND_TIMEOUT_MS: SEND_TIMEOUT_MS, MAX_TRIES: MAX_TRIES };

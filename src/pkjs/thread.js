@@ -37,14 +37,33 @@ function clean(text) {
   return String(text).replace(/[\x1e\x00]/g, ' ');
 }
 
-/** Encode entries, dropping the oldest until the UTF-8 size fits maxBytes. */
+/** Encode entries, keeping the newest that fit within maxBytes UTF-8 bytes.
+ * If even the single newest entry exceeds maxBytes, truncate it UTF-8-safely
+ * instead of dropping it and leaving the screen blank. */
 function encode(entries, maxBytes) {
-  var list = entries.slice();
-  for (;;) {
-    var s = list.map(function (e) { return e.role + clean(e.text); }).join(P.RS);
-    if (U.byteLength(s) <= maxBytes || list.length === 0) return s;
-    list.shift();
+  if (!entries || entries.length === 0 || maxBytes < 1) return '';
+  var chosen = [];
+  var used = 0;
+  for (var i = entries.length - 1; i >= 0; i--) {
+    var rec = entries[i].role + clean(entries[i].text);
+    var bytes = U.byteLength(rec);
+    var sep = chosen.length > 0 ? 1 : 0;
+    if (used + sep + bytes <= maxBytes) {
+      chosen.push(rec);
+      used += sep + bytes;
+    } else {
+      if (chosen.length === 0) {
+        var text = clean(entries[i].text);
+        var trimmed = maxBytes >= 5
+          ? U.truncateBytes(text, maxBytes - 4) + '\u2026'
+          : U.truncateBytes(text, maxBytes - 1);
+        chosen.push(entries[i].role + trimmed);
+      }
+      break;
+    }
   }
+  chosen.reverse();
+  return chosen.join(P.RS);
 }
 
 function decode(s) {

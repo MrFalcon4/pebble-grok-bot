@@ -51,8 +51,9 @@ size_t utf8_trim_partial_tail(const char *s, size_t len) {
 size_t utf8_copy(char *dst, size_t dst_size, const char *src) {
   if (dst_size == 0) return 0;
   if (!src) { dst[0] = '\0'; return 0; }
-  size_t len = strlen(src);
   size_t max = dst_size - 1;
+  size_t len = 0;
+  while (len < dst_size && src[len]) len++;
   if (len > max) len = utf8_trim_partial_tail(src, max);
   memcpy(dst, src, len);
   dst[len] = '\0';
