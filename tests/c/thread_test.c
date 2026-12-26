@@ -24,6 +24,12 @@ static void test_reassembly(void) {
   CHECK(rx.len == strlen("Uhello\x1e" "Ahi \xC3\xA9!"));
   CHECK(strcmp(rx.buf, "Uhello\x1e" "Ahi \xC3\xA9!") == 0);
 
+  // Newlines inside a record survive chunk reassembly.
+  CHECK(thread_rx_begin(&rx, 11, 2));
+  CHECK(chunk(&rx, 11, 0, "Afirst para\n"));
+  CHECK(chunk(&rx, 11, 1, "\nsecond para"));
+  CHECK(rx.complete && strcmp(rx.buf, "Afirst para\n\nsecond para") == 0);
+
   // Zero parts: empty thread, complete immediately.
   CHECK(thread_rx_begin(&rx, 8, 0));
   CHECK(rx.complete && !rx.active && rx.len == 0 && rx.buf[0] == '\0');
@@ -136,6 +142,13 @@ static void test_parse(void) {
   strcpy(buf, "A\xF0\x9F\x98\x80 ok");
   n = thread_parse(buf, strlen(buf), m, MAX_MSGS);
   CHECK(n == 1 && strcmp(m[0].text, "\xF0\x9F\x98\x80 ok") == 0 && m[0].len == 7);
+
+  // Blank lines inside one agent reply stay in that record.
+  strcpy(buf, "APara one\n\nPara two\n- item\x1e" "Anext");
+  n = thread_parse(buf, strlen(buf), m, MAX_MSGS);
+  CHECK(n == 2);
+  CHECK(m[0].role == 'A' && strcmp(m[0].text, "Para one\n\nPara two\n- item") == 0);
+  CHECK(m[1].role == 'A' && strcmp(m[1].text, "next") == 0);
 
   CHECK(thread_parse(buf, strlen(buf), m, 0) == 0);
 }

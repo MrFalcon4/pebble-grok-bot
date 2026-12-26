@@ -33,6 +33,18 @@ function syncAgentReplies(thread, replies) {
   while (thread.entries.length > MAX_ENTRIES) thread.entries.shift();
 }
 
+/** Replace agent bubbles when the phone thread has no user/note rows yet.
+ * Used while a cold open peels history from newest to oldest. */
+function setAgentReplies(thread, replies) {
+  var hasOther = thread.entries.some(function (e) { return e.role !== 'A'; });
+  if (hasOther) {
+    syncAgentReplies(thread, replies);
+    return;
+  }
+  thread.entries = (replies || []).map(function (t) { return { role: 'A', text: t }; });
+  while (thread.entries.length > MAX_ENTRIES) thread.entries.shift();
+}
+
 function clean(text) {
   return String(text).replace(/[\x1e\x00]/g, ' ');
 }
@@ -77,5 +89,5 @@ function decode(s) {
 
 module.exports = {
   createThread: createThread, push: push, syncAgentReplies: syncAgentReplies,
-  encode: encode, decode: decode, MAX_ENTRIES: MAX_ENTRIES
+  setAgentReplies: setAgentReplies, encode: encode, decode: decode, MAX_ENTRIES: MAX_ENTRIES
 };

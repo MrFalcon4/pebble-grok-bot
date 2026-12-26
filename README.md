@@ -52,8 +52,10 @@ and **No phone** (shown when the phone is disconnected and no bots are cached).
   `agent/chats`, forwards the bot list to the watch, and maps watch requests to the plugin actions
   `send_to_agent` and `read_grok_bot`. Every action is routed by the bot's `instanceId`.
   After a send receipt it polls `read_grok_bot` with backoff (4, 6, 10, 15 s, then every 15 s,
-  90 s budget) and stops when the reply settles or the chat is left. Long replies are split into
-  UTF-8-safe chunks.
+  90 s budget) and stops when the reply settles or the chat is left. The plugin joins assistant
+  messages with blank lines, so reply boundaries are recovered from a known snapshot or by
+  peeling `limit: 1` tails; a multi-paragraph reply stays one watch bubble. Long replies are
+  split into UTF-8-safe chunks.
 - **Emulator demo**: the emulator has no plugin host, so `GROKBOT_DEMO=1 pebble build` bundles
   `tools/demo/grokbot_demo.js`, a fake plugin with fake bots. The release build replaces it with an
   inert stub.
@@ -64,7 +66,7 @@ and **No phone** (shown when the phone is disconnected and no bots are cached).
 pebble clean && pebble build          # release build -> build/pebble-grok-bot.pbw
 GROKBOT_DEMO=1 pebble build           # emulator demo build
 GROKBOT_DEMO=1 GROKBOT_DEMO_SCENE=signedout pebble build   # demo build, signed out
-npm test                              # 25 Node tests + host C tests
+npm test                              # 44 Node tests + host C tests
 sh tests/c/run.sh                     # host C tests, ASan/UBSan, -Werror
 ```
 
@@ -73,8 +75,8 @@ Compiler warnings are errors (`-Wall -Wextra -Werror` plus extra checks, see `ws
 
 ## Verified
 
-- Release build for emery: 0 compiler warnings. Static RAM 32,168 B (text 15,128 + data 112 + bss 16,928).
-- Host C tests: 266 checks, 0 failures. Node tests: 25/25.
+- Release build for emery: 0 compiler warnings. Static RAM 33,584 B (text 20,844 + data 668 + bss 12,072).
+- Host C tests: 376 checks, 0 failures. Node tests: 44/44.
 - Emery emulator (demo builds): all seven screens captured in `../screens/`.
   Runtime heap: 24 B at `main()`, 2,968 B after AppMessage opens, peak 3,240 B after opening a chat
   and sending; exit reports `Still allocated <0B>`.

@@ -331,6 +331,130 @@ static size_t append_record(Model *m, char role, const char *text, size_t text_l
   return need;
 }
 
+// Older phone builds split one multi-paragraph reply on blank lines, so a
+// restored watch cache can hold "Para1" and "Para2" as separate agent bubbles.
+// If the phone now sends the rejoined reply, fold those fragments back together
+// and keep the user's own messages in place.
+static bool agent_eq(const char *hbuf, const Rec *held, const char *src, const Rec *in) {
+  return held->len == in->len && memcmp(hbuf + held->off, src + in->off, in->len) == 0;
+}
+
+// True if held agents [begin, end) joined with "\n\n" equal the incoming reply.
+static bool join_eq(const char *hbuf, const Rec *held, const int *agent_idx, int begin, int end,
+                    const char *src, const Rec *in) {
+  size_t pos = 0;
+  int k;
+  if (end <= begin) return false;
+  for (k = begin; k < end; k++) {
+    const Rec *r = &held[agent_idx[k]];
+    if (k > begin) {
+      if (pos + 2 > in->len || src[in->off + pos] != '\n' || src[in->off + pos + 1] != '\n') return false;
+      pos += 2;
+    }
+    if (pos + r->len > in->len || memcmp(hbuf + r->off, src + in->off + pos, r->len) != 0) return false;
+    pos += r->len;
+  }
+  return pos == in->len;
+}
+
+static bool try_regroup_split_replies(Model *m, const char *src, const Rec *held, int nh,
+                                      const Rec *in, int ni) {
+  int i;
+  for (i = 0; i < ni; i++) {
+    if (in[i].role != 'A') return false;
+  }
+  if (ni == 0 || nh == 0) return false;
+
+  int agent_idx[MERGE_MAX_RECS];
+  int na = 0;
+  for (i = 0; i < nh; i++) {
+    if (held[i].role == 'A') agent_idx[na++] = i;
+  }
+  if (na == 0) return false;
+
+  int starts[MERGE_MAX_RECS];
+  int ends[MERGE_MAX_RECS];
+  int drop = -1;
+  int matched = 0;
+  bool regrouped = false;
+
+  for (int start0 = 0; start0 < na; start0++) {
+    int h = start0;
+    int nmatch = 0;
+    bool ok = true;
+    bool did_join = false;
+    for (i = 0; i < ni && ok; i++) {
+      if (h >= na) break;
+      int begin = h;
+      if (agent_eq(m->thread_buf, &held[agent_idx[h]], src, &in[i])) {
+        h++;
+      } else {
+        int end = h + 1;
+        while (end <= na && !join_eq(m->thread_buf, held, agent_idx, begin, end, src, &in[i])) end++;
+        if (end > na || end == begin + 1) { ok = false; break; }
+        h = end;
+        did_join = true;
+      }
+      if (nmatch >= MERGE_MAX_RECS) { ok = false; break; }
+      starts[nmatch] = begin;
+      ends[nmatch] = h;
+      nmatch++;
+    }
+    if (ok && nmatch > 0 && h == na && did_join) {
+      drop = start0;
+      matched = nmatch;
+      regrouped = true;
+      break;
+    }
+  }
+  if (!regrouped) return false;
+
+  char *rebuilt = malloc(THREAD_BYTES);
+  if (!rebuilt) return false;
+  size_t p = 0;
+  int ai = 0;
+  int group = 0;
+  for (i = 0; i < nh; i++) {
+    char role = held[i].role;
+    const char *text = m->thread_buf + held[i].off;
+    uint16_t tlen = held[i].len;
+    if (role == 'A') {
+      if (ai < drop) { ai++; continue; }
+      if (group < matched && ai == starts[group]) {
+        text = src + in[group].off;
+        tlen = in[group].len;
+        int last = ends[group] - 1;
+        ai++;
+        while (ai <= last && i + 1 < nh && held[i + 1].role == 'A') {
+          i++;
+          ai++;
+        }
+        group++;
+      } else {
+        ai++;
+      }
+    }
+    size_t need = (size_t)tlen + 1 + (p > 0 ? 1 : 0);
+    if (p + need > THREAD_BYTES - 1) break;
+    if (p > 0) rebuilt[p++] = THREAD_RS;
+    rebuilt[p++] = role;
+    memcpy(rebuilt + p, text, tlen);
+    p += tlen;
+  }
+  for (i = matched; i < ni; i++) {
+    size_t need = (size_t)in[i].len + 1 + (p > 0 ? 1 : 0);
+    if (p + need > THREAD_BYTES - 1) break;
+    if (p > 0) rebuilt[p++] = THREAD_RS;
+    rebuilt[p++] = 'A';
+    memcpy(rebuilt + p, src + in[i].off, in[i].len);
+    p += in[i].len;
+  }
+  rebuilt[p] = '\0';
+  model_set_thread(m, m->thread_id, rebuilt, p);
+  free(rebuilt);
+  return true;
+}
+
 void model_merge_thread(Model *m, const char *id, const char *encoded, size_t len) {
   bool same = id && m->thread_id[0] && strncmp(m->thread_id, id, ID_BYTES) == 0;
   if (!same || m->thread_len == 0 || m->msg_count == 0) {
@@ -355,6 +479,7 @@ void model_merge_thread(Model *m, const char *id, const char *encoded, size_t le
     return;
   }
   if (is_subsequence(encoded, in, ni, m->thread_buf, held, nh)) return; // nothing new: keep held
+  if (try_regroup_split_replies(m, encoded, held, nh, in, ni)) return;
 
   // Partial overlap: append incoming records after the largest suffix/prefix
   // overlap, skipping records already held.

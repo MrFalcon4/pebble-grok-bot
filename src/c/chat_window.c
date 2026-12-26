@@ -48,7 +48,7 @@ typedef struct {
   uint16_t w;
   uint16_t h;
   uint16_t text_h;
-  int16_t y;            // offset from content top
+  int32_t y;            // offset from content top
 } BubbleGeo;
 
 static BubbleGeo s_geo[MAX_MSGS];
@@ -103,7 +103,7 @@ static void ensure_layout(int view_w) {
     int max_outer = msg->role == 'U' ? BUBBLE_MAX_W : 176;
     if (max_outer > view_w - 16) max_outer = view_w - 16;
     int max_w = max_outer - 2 * BUBBLE_PAD_X;
-    GSize sz = graphics_text_layout_get_content_size(msg->text, font, GRect(0, 0, max_w, 2000),
+    GSize sz = graphics_text_layout_get_content_size(msg->text, font, GRect(0, 0, max_w, 8192),
                                                      GTextOverflowModeWordWrap, GTextAlignmentLeft);
     int w = sz.w + 2 * BUBBLE_PAD_X;
     if (w > max_outer) w = max_outer;
@@ -112,7 +112,7 @@ static void ensure_layout(int view_w) {
     s_geo[i].w = (uint16_t)w;
     s_geo[i].h = (uint16_t)h;
     s_geo[i].text_h = (uint16_t)sz.h;
-    s_geo[i].y = (int16_t)y;
+    s_geo[i].y = y;
     y += h + MSG_GAP;
   }
   if (typing) y += 30;

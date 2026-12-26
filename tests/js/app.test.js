@@ -32,13 +32,46 @@ function nextCall(b, action) {
   return c;
 }
 
-async function answerRead(b, text) {
-  await h.flush();
-  var c = nextCall(b, 'read_grok_bot');
-  c.resolve({ ok: true, text: text });
-  await h.flush();
-  await h.flush();
-  return c;
+function repliesFromFixture(text) {
+  if (typeof text !== 'string') return { name: 'Grok Bot', replies: [] };
+  var no = ' has no replies yet.';
+  if (text.length > no.length && text.slice(-no.length) === no && text.indexOf('\n') === -1) {
+    return { name: text.slice(0, -no.length), replies: [] };
+  }
+  var sep = text.indexOf(': ');
+  var name = sep > 0 ? text.slice(0, sep) : 'Grok Bot';
+  var body = sep > 0 ? text.slice(sep + 2) : text;
+  // Legacy fixtures use "\n\n" only between distinct single-paragraph replies.
+  var replies = body ? body.split(/\n\n+/).map(function (r) { return r.trim(); }).filter(Boolean) : [];
+  return { name: name, replies: replies };
+}
+
+function pluginReadText(name, replies, limit) {
+  limit = Math.max(1, Math.min(20, limit || 3));
+  var list = (replies || []).slice(-limit);
+  return list.length ? name + ': ' + list.join('\n\n') : name + ' has no replies yet.';
+}
+
+async function answerRead(b, text, replyList) {
+  var fixture = Array.isArray(replyList)
+    ? { name: (typeof text === 'string' && text) ? text : 'Atlas', replies: replyList }
+    : repliesFromFixture(text);
+  var first = null;
+  var chatId = null;
+  for (var n = 0; n < 24; n++) {
+    await h.flush();
+    var pending = b.fake.invocations.filter(function (c) { return c.req.action === 'read_grok_bot'; });
+    if (!pending.length) break;
+    if (chatId && pending[0].req.args.chat_id !== chatId) break;
+    var c = nextCall(b, 'read_grok_bot');
+    if (!first) first = c;
+    chatId = c.req.args.chat_id;
+    c.resolve({ ok: true, text: pluginReadText(fixture.name, fixture.replies, c.req.args.limit) });
+    await h.flush();
+    await h.flush();
+  }
+  assert.ok(first, 'expected a read_grok_bot call');
+  return first;
 }
 
 async function failRead(b, err) {
@@ -380,6 +413,8 @@ test('thread encoding round-trips and drops oldest entries to fit', function () 
   T.push(th, 'U', 'hi');
   T.push(th, 'A', 'yo');
   assert.deepStrictEqual(T.decode(T.encode(th.entries, 4095)), [{ role: 'U', text: 'hi' }, { role: 'A', text: 'yo' }]);
+  var multi = 'Para one\n\nPara two\n- item';
+  assert.deepStrictEqual(T.decode(T.encode([{ role: 'A', text: multi }], 4095)), [{ role: 'A', text: multi }]);
   var enc = T.encode([{ role: 'A', text: 'aaaa' }, { role: 'A', text: 'bbbb' }], 6);
   assert.strictEqual(enc, 'Abbbb');
   for (var i = 0; i < 40; i++) T.push(th, 'A', 'r' + i);
@@ -498,6 +533,88 @@ test('reopening a thinking chat picks up an arrived reply and clears pending', a
   assert.strictEqual(lastThread(b).status, P.CHAT_ONLINE);
   assert.strictEqual(b.app._debug().threads['id-atlas'].pending, null);
   assert.strictEqual(b.app._debug().polling, false);
+});
+
+test('opening a chat keeps a multi-paragraph reply in one bubble', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var reply = 'Here is the plan:\n\n- Move the review\n- Tell the team\n\nDone.';
+  await answerRead(b, 'Atlas', [reply]);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + ':' + e.text; }),
+    ['A:' + reply]);
+});
+
+test('opening a chat reconstructs mixed single and multi-paragraph replies', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var replies = [
+    'Morning.',
+    'Notes:\n\n1. First\n2. Second\n\nThanks.',
+    '## Done\n\nAll set.'
+  ];
+  await answerRead(b, 'Atlas', replies);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.text; }), replies);
+});
+
+test('polling after send keeps a multi-paragraph answer in one bubble', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas', ['old reply']);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'do it' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b.clock.advance(4000);
+  var answer = 'Moved it.\n\nThursday at 15:00 works.\n\nI told the team.';
+  await answerRead(b, 'Atlas', ['old reply', answer]);
+  assert.strictEqual(lastThread(b).status, P.CHAT_ONLINE);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + e.text; }),
+    ['Aold reply', 'Udo it', 'A' + answer]);
+});
+
+test('manual check reconstructs a newly arrived multi-paragraph reply', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas', ['old']);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 'id-atlas' } });
+  var answer = 'Two paragraphs.\n\nStill one reply.';
+  await answerRead(b, 'Atlas', ['old', answer]);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.text; }), ['old', answer]);
+});
+
+test('no-replies state stays empty', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  assert.deepStrictEqual(lastThread(b).entries, []);
+});
+
+test('a long multi-paragraph reply near the thread budget stays one record', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var reply = ('Paragraph with accents é and emoji 😀.\n\n').repeat(40).trim();
+  await answerRead(b, 'Atlas', [reply]);
+  var entries = lastThread(b).entries;
+  assert.strictEqual(entries.length, 1);
+  assert.strictEqual(entries[0].role, 'A');
+  assert.ok(entries[0].text.indexOf('\n\n') !== -1);
+  var U = require('../../src/pkjs/utf8');
+  assert.ok(U.byteLength(T.encode(entries, 4095)) <= 4095);
+});
+
+test('sliding window after several multi-paragraph replies keeps later bubbles intact', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var first = [];
+  for (var i = 0; i < 8; i++) first.push('Reply ' + i + '\n\nBody ' + i);
+  await answerRead(b, 'Atlas', first);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.text; }), first);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 'id-atlas' } });
+  var next = first.slice(1).concat(['Reply 8\n\nBody 8']);
+  await answerRead(b, 'Atlas', next);
+  var texts = lastThread(b).entries.map(function (e) { return e.text; });
+  assert.ok(texts.indexOf('Reply 8\n\nBody 8') !== -1);
+  assert.ok(texts.indexOf('Reply 7\n\nBody 7') !== -1);
 });
 
 test('sender watchdog recovers when sendAppMessage hangs without ack/nack', function () {

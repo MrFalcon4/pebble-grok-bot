@@ -142,6 +142,17 @@ static void test_persistence(void) {
   dump(b, d, sizeof(d));
   CHECK(strcmp(d, "U:move it|A:done|U:thanks|A:\xC3\xA9 ok") == 0);
 
+  // Multi-paragraph agent text keeps its blank lines across persist/load.
+  set(a, "bot-b", "Uask\x1e" "APara one\n\nPara two\n- item");
+  model_flush(a);
+  model_init(b);
+  model_load(b);
+  dump(b, d, sizeof(d));
+  CHECK(b->msg_count == 2);
+  CHECK(strcmp(d, "U:ask|A:Para one\n\nPara two\n- item") == 0);
+  set(a, "bot-b", "Umove it\x1e" "Adone\x1e" "Uthanks\x1e" "A\xC3\xA9 ok");
+  model_flush(a);
+
   // Legacy data saved with NUL separators still loads as separate records.
   for (uint32_t k = 31; k < 39; k++) {
     if (!g_persist[k].used) continue;
@@ -261,6 +272,21 @@ static void test_merge(void) {
   merge(m, "bot-a", "A2\x1e" "A3\x1e" "A4");
   dump(m, d, sizeof(d));
   CHECK(strcmp(d, "U:a|A:1|A:2|A:3|A:4") == 0);
+
+  // Multi-paragraph replies stay one record through merge.
+  set(m, "bot-a", "Uask\x1e" "APara one\n\nPara two");
+  merge(m, "bot-a", "APara one\n\nPara two");
+  dump(m, d, sizeof(d));
+  CHECK(strcmp(d, "U:ask|A:Para one\n\nPara two") == 0);
+  merge(m, "bot-a", "APara one\n\nPara two\x1e" "ANext\n\nreply");
+  dump(m, d, sizeof(d));
+  CHECK(strcmp(d, "U:ask|A:Para one\n\nPara two|A:Next\n\nreply") == 0);
+
+  // Upgrade path: a cache that split one reply on blank lines is regrouped.
+  set(m, "bot-a", "Uask\x1e" "APara one\x1e" "APara two\x1e" "Ubye\x1e" "ASee you");
+  merge(m, "bot-a", "APara one\n\nPara two\x1e" "ASee you");
+  dump(m, d, sizeof(d));
+  CHECK(strcmp(d, "U:ask|A:Para one\n\nPara two|U:bye|A:See you") == 0);
 
   // Different bot: replace.
   merge(m, "bot-b", "Aother");
