@@ -24,8 +24,12 @@ void ui_monogram(const char *name, char *out, size_t out_size) {
   if (!name || !name[0] || out_size < 5) return;
   // Skip leading spaces.
   while (*name == ' ') name++;
+  if (!*name) return;
   int n = utf8_seq_len((unsigned char)*name);
   if (n <= 0 || (size_t)n >= out_size) n = 1;
+  for (int k = 1; k < n; k++) {
+    if (!name[k]) { n = k; break; }
+  }
   memcpy(out, name, (size_t)n);
   out[n] = '\0';
   if (n == 1 && out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');

@@ -15,9 +15,14 @@ static void save_cb(void *ctx) {
 }
 
 static void schedule_save(void) {
-  if (!s_model.dirty) return;
+  if (!model_is_dirty(&s_model)) return;
   if (s_save_timer) app_timer_reschedule(s_save_timer, SAVE_DELAY_MS);
   else s_save_timer = app_timer_register(SAVE_DELAY_MS, save_cb, NULL);
+}
+
+static void refresh_active(void) {
+  if (chat_window_is_open()) chat_window_refresh();
+  else home_window_refresh();
 }
 
 static void on_comm(CommEvent ev) {
@@ -31,8 +36,7 @@ static void on_comm(CommEvent ev) {
     case COMM_EV_CONN:
       break;
   }
-  home_window_refresh();
-  chat_window_refresh();
+  refresh_active();
   schedule_save();
 }
 
@@ -42,8 +46,7 @@ static void touch_handler(const TouchEvent *e, void *ctx) {
 }
 
 static void unobstructed_did_change(void *ctx) {
-  home_window_refresh();
-  chat_window_refresh();
+  refresh_active();
 }
 
 static void init(void) {
@@ -67,7 +70,6 @@ static void deinit(void) {
 #endif
   if (s_save_timer) app_timer_cancel(s_save_timer);
   s_save_timer = NULL;
-  s_model.dirty = true;
   model_flush(&s_model);
   comm_deinit();
   chat_window_destroy();

@@ -8,7 +8,8 @@
 //   read_grok_bot with backoff and diff against the pre-send snapshot.
 // - A send whose delivery is uncertain (timeout, network error, 5xx) is never
 //   retried automatically; the watch shows UNCERTAIN and the user checks.
-// - Only one plugin action runs at a time.
+// - Only one plugin action runs at a time, with a JS-side watchdog so a hung
+//   host promise cannot deadlock the queue.
 //
 // Everything Pebble-specific is injected so the flow runs under Node.
 'use strict';
@@ -20,6 +21,7 @@ var T = require('./thread');
 var createSender = require('./sender').createSender;
 
 var ACTION_TIMEOUT_MS = 25000;
+var ACTION_WATCHDOG_MS = ACTION_TIMEOUT_MS + 5000;
 var READ_LIMIT = 8;
 var POLL_DELAYS_MS = [4000, 6000, 10000, 15000];
 var POLL_STEADY_MS = 15000;
@@ -28,6 +30,22 @@ var QUIET_MS = 6000;            // after a new reply, wait this long for more
 var FIRST_DATA_TIMEOUT_MS = 20000;
 var MAX_ID_CHARS = 64;
 
+/**
+ * Classify a failed send.
+ * 'not_sent': the plugin says nothing was delivered (INVALID_ARGS, refusal,
+ *             "responding slowly, so the message was not sent").
+ * 'auth':     signed out / expired.
+ * 'uncertain': anything else: timeout, network error, 5xx, host timeout.
+ */
+function classifySendFailure(res) {
+  var code = (res && res.code) || 'UNKNOWN';
+  var msg = (res && res.message) || '';
+  if (code === 'AUTH_REQUIRED') return 'auth';
+  if (code === 'INVALID_ARGS') return 'not_sent';
+  if (code === 'PLUGIN_UNAVAILABLE' && /not sent|did not accept/i.test(msg)) return 'not_sent';
+  return 'uncertain';
+}
+
 function createApp(env) {
   var Pb = env.Pebble;
   var schedule = env.schedule || setTimeout;
@@ -35,7 +53,7 @@ function createApp(env) {
   var now = env.now || Date.now;
   var log = env.log || function () {};
 
-  var sender = createSender(function (m, ack, nack) { Pb.sendAppMessage(m, ack, nack); }, schedule, log);
+  var sender = createSender(function (m, ack, nack) { Pb.sendAppMessage(m, ack, nack); }, schedule, log, cancel);
 
   var bots = [];                 // [{ id, name }]
   var haveChats = false;
@@ -48,8 +66,13 @@ function createApp(env) {
   var started = false;
   var firstDataTimer = null;
 
-  // Serialized plugin actions.
+  // Last BLE payloads sent, to skip redundant Bluetooth transfers.
+  var lastBotsSig = null;
+  var lastThreadSig = null;
+
+  // Serialized plugin actions (one in flight; urgent sends jump ahead of polls).
   var actionBusy = false;
+  var activeJob = null;
   var actionQueue = [];
 
   // Polling state for the active bot.
@@ -71,6 +94,13 @@ function createApp(env) {
   function indexOfId(id) {
     for (var i = 0; i < bots.length; i++) if (bots[i].id === id) return i;
     return -1;
+  }
+
+  function clearFirstDataTimer() {
+    if (firstDataTimer !== null) {
+      cancel(firstDataTimer);
+      firstDataTimer = null;
+    }
   }
 
   function pluginInstalled() {
@@ -102,15 +132,27 @@ function createApp(env) {
     return P.LINK_LOADING;
   }
 
-  function sendBots() {
+  function botsSignature(nextLink, list) {
+    var parts = [String(nextLink)];
+    for (var i = 0; i < list.length; i++) parts.push(list[i].id + '\x1f' + list[i].name);
+    return parts.join('\x1e');
+  }
+
+  function sendBots(force) {
     link = computeLink();
     var list = link === P.LINK_OK ? bots : [];
+    var sig = botsSignature(link, list);
+    if (!force && sig === lastBotsSig) return;
+    // Avoid sending a transient LINK_LOADING frame right before agent/chats arrives.
+    if (!force && link === P.LINK_LOADING && lastBotsSig === null) return;
+    lastBotsSig = sig;
+    var onFail = function (ok) { if (!ok && lastBotsSig === sig) lastBotsSig = null; };
     sender.drop(function (m) { return m.cmd === P.PCMD_BOTS || m.cmd === P.PCMD_BOT; });
-    sender.send({ cmd: P.PCMD_BOTS, status: link, total: list.length });
+    sender.send({ cmd: P.PCMD_BOTS, status: link, total: list.length }, onFail);
     list.forEach(function (b, i) {
       sender.send({ cmd: P.PCMD_BOT, idx: i, total: list.length,
                     id: U.truncateBytes(b.id, P.ID_BYTES - 1),
-                    name: U.truncateBytes(b.name, P.NAME_BYTES - 1) });
+                    name: U.truncateBytes(b.name, P.NAME_BYTES - 1) }, onFail);
     });
   }
 
@@ -123,7 +165,8 @@ function createApp(env) {
       return;
     }
     configured = { ready: c.boolean.value, text: shortText(c) || '' };
-    sendBots();
+    clearFirstDataTimer();
+    sendBots(false);
   }
 
   function onChats(envelope) {
@@ -145,7 +188,8 @@ function createApp(env) {
     bots = next;
     haveChats = true;
     chatsError = null;
-    sendBots();
+    clearFirstDataTimer();
+    sendBots(false);
   }
 
   function onSourceError(which, err) {
@@ -153,7 +197,7 @@ function createApp(env) {
     log(which + ' error: ' + code);
     if (which === 'chats') chatsError = code;
     else if (code === 'AUTH_REQUIRED') configured = { ready: false, text: 'Sign in in settings' };
-    sendBots();
+    sendBots(false);
   }
 
   function subscribe() {
@@ -181,34 +225,82 @@ function createApp(env) {
     if (typeof Pb.subscribeToSource !== 'function' || typeof Pb.invokeAction !== 'function') {
       log('this Pebble app has no plugin API');
       chatsError = 'NO_API';
-      sendBots();
+      sendBots(true);
       return;
+    }
+    if (pluginInstalled() === false) {
+      sendBots(true);
     }
     subscribe();
     firstDataTimer = schedule(function () {
       firstDataTimer = null;
-      if (!haveChats && !configured && link === P.LINK_LOADING) sendBots();
+      if (!haveChats && !configured && link === P.LINK_LOADING) sendBots(true);
     }, FIRST_DATA_TIMEOUT_MS);
   }
 
-  // ---------- plugin actions (serialized) ----------
+  // ---------- plugin actions (serialized, prioritized, read-coalesced) ----------
 
-  function runAction(action, args, cb) {
-    actionQueue.push({ action: action, args: args, cb: cb });
+  function jobPriority(kind) {
+    if (kind === 'send' || kind === 'presend') return 0;
+    if (kind === 'check' || kind === 'open') return 1;
+    return 2; // 'poll'
+  }
+
+  function enqueueJob(job) {
+    var prio = jobPriority(job.kind);
+    var idx = actionQueue.length;
+    while (idx > 0 && jobPriority(actionQueue[idx - 1].kind) > prio) idx--;
+    actionQueue.splice(idx, 0, job);
     pumpActions();
+  }
+
+  function cancelQueuedReads(pred) {
+    actionQueue = actionQueue.filter(function (job) {
+      return job.action !== 'read_grok_bot' || !pred(job);
+    });
+  }
+
+  function runSendAction(id, text, cb) {
+    enqueueJob({ action: 'send_to_agent', args: { message: text, chat_id: id },
+                 kind: 'send', id: id, cbs: [cb] });
   }
 
   function pumpActions() {
     if (actionBusy || actionQueue.length === 0) return;
     var job = actionQueue.shift();
     actionBusy = true;
+    activeJob = job;
     var done = false;
+    var watchdog = schedule(function () {
+      watchdog = null;
+      finish({ ok: false, code: 'TIMEOUT', message: 'Plugin request timed out' });
+    }, ACTION_WATCHDOG_MS);
+
     function finish(result) {
       if (done) return;
       done = true;
+      if (watchdog !== null) { cancel(watchdog); watchdog = null; }
       actionBusy = false;
-      try { job.cb(result); } finally { pumpActions(); }
+      activeJob = null;
+      var parsed = null;
+      var outRes = result;
+      if (job.action === 'read_grok_bot' && result.ok) {
+        var bot = botById(job.id);
+        var pRes = R.parseRead(result.text, bot ? [bot.name] : []);
+        if (pRes.ok) parsed = pRes;
+        else outRes = { ok: false, code: 'BAD_RESULT' };
+      }
+      var cbs = job.cbs;
+      try {
+        for (var i = 0; i < cbs.length; i++) {
+          if (job.action === 'read_grok_bot') cbs[i](outRes, parsed);
+          else cbs[i](outRes);
+        }
+      } finally {
+        pumpActions();
+      }
     }
+
     var p;
     try {
       p = Pb.invokeAction({ plugin: P.PLUGIN_UUID, action: job.action, args: job.args,
@@ -234,61 +326,71 @@ function createApp(env) {
     });
   }
 
-  /**
-   * Classify a failed send.
-   * 'not_sent': the plugin says nothing was delivered (INVALID_ARGS, refusal,
-   *             "responding slowly, so the message was not sent").
-   * 'auth':     signed out / expired.
-   * 'uncertain': anything else: timeout, network error, 5xx, host timeout.
-   */
-  function classifySendFailure(res) {
-    var code = res.code || 'UNKNOWN';
-    var msg = res.message || '';
-    if (code === 'AUTH_REQUIRED') return 'auth';
-    if (code === 'INVALID_ARGS') return 'not_sent';
-    if (code === 'PLUGIN_UNAVAILABLE' && /not sent|did not accept/i.test(msg)) return 'not_sent';
-    return 'uncertain';
-  }
-
   function agentTexts(th) {
     return th.entries.filter(function (e) { return e.role === 'A'; })
       .map(function (e) { return e.text; });
   }
 
-  function readBot(id, cb) {
-    runAction('read_grok_bot', { chat_id: id, limit: READ_LIMIT }, function (res) {
-      if (!res.ok) { cb(res, null); return; }
-      var bot = botById(id);
-      var parsed = R.parseRead(res.text, bot ? [bot.name] : []);
-      if (!parsed.ok) { cb({ ok: false, code: 'BAD_RESULT' }, null); return; }
-      cb(res, parsed);
-    });
+  function readBot(id, kind, cb) {
+    // Share an in-flight read for the same bot instead of issuing a second
+    // back-to-back EnsureSandBox + tail round trip.
+    if (activeJob && activeJob.action === 'read_grok_bot' && activeJob.id === id) {
+      activeJob.cbs.push(cb);
+      return;
+    }
+    for (var i = 0; i < actionQueue.length; i++) {
+      var qj = actionQueue[i];
+      if (qj.action === 'read_grok_bot' && qj.id === id) {
+        qj.cbs.push(cb);
+        if (jobPriority(kind) < jobPriority(qj.kind)) {
+          qj.kind = kind;
+          actionQueue.splice(i, 1);
+          enqueueJob(qj);
+        }
+        return;
+      }
+    }
+    enqueueJob({ action: 'read_grok_bot', args: { chat_id: id, limit: READ_LIMIT },
+                 kind: kind, id: id, cbs: [cb] });
   }
 
   // ---------- watch updates ----------
 
-  function sendThread(id) {
-    if (id !== activeId) return;
+  function sendThread(id, force) {
+    if (id !== activeId) return false;
     var th = threadFor(id);
     var idx = indexOfId(id);
     var body = T.encode(th.entries, P.THREAD_BYTES - 1);
+    var sig = id + '\x00' + th.state + '\x00' + body;
+    if (!force && sig === lastThreadSig) return false;
+    lastThreadSig = sig;
     var chunks = body.length ? U.chunkBytes(body, P.CHUNK_BYTES) : [];
     var mySeq = ++seq;
     var wid = U.truncateBytes(id, P.ID_BYTES - 1);
+    var onFail = function (ok) {
+      if (!ok) {
+        // Drop orphaned chunks of the failed transfer and force resend next time.
+        sender.drop(function (m) { return m.cmd === P.PCMD_CHUNK && m.seq === mySeq; });
+        if (lastThreadSig === sig) lastThreadSig = null;
+      }
+    };
     sender.drop(function (m) {
       return (m.cmd === P.PCMD_THREAD || m.cmd === P.PCMD_CHUNK) && m.seq !== mySeq;
     });
-    sender.send({ cmd: P.PCMD_THREAD, seq: mySeq, idx: idx, id: wid, parts: chunks.length, status: th.state });
+    sender.send({ cmd: P.PCMD_THREAD, seq: mySeq, idx: idx, id: wid, parts: chunks.length, status: th.state }, onFail);
     chunks.forEach(function (c, i) {
-      sender.send({ cmd: P.PCMD_CHUNK, seq: mySeq, part: i, text: c });
+      sender.send({ cmd: P.PCMD_CHUNK, seq: mySeq, part: i, text: c }, onFail);
     });
+    return true;
   }
 
   function sendState(id, note) {
     if (id !== activeId) return;
     var th = threadFor(id);
-    var m = { cmd: P.PCMD_STATE, idx: indexOfId(id), id: U.truncateBytes(id, P.ID_BYTES - 1), status: th.state };
+    var wid = U.truncateBytes(id, P.ID_BYTES - 1);
+    var m = { cmd: P.PCMD_STATE, idx: indexOfId(id), id: wid, status: th.state };
     if (note) m.text = U.truncateBytes(note, 80);
+    sender.drop(function (q) { return q.cmd === P.PCMD_STATE && q.id === wid; });
     sender.send(m);
   }
 
@@ -296,6 +398,7 @@ function createApp(env) {
     var th = threadFor(id);
     th.state = state;
     th.note = note || '';
+    if (id === activeId) lastThreadSig = null;
     sendState(id, note);
   }
 
@@ -307,9 +410,9 @@ function createApp(env) {
     poll = null;
   }
 
-  function startPolling(id) {
+  function startPolling(id, startedAt) {
     stopPolling();
-    poll = { id: id, gen: generation, startedAt: now(), step: 0, timer: null, gotReply: false, lastNewAt: 0 };
+    poll = { id: id, gen: generation, startedAt: startedAt || now(), step: 0, timer: null, gotReply: false, lastNewAt: 0 };
     schedulePoll(POLL_DELAYS_MS[0]);
   }
 
@@ -326,7 +429,7 @@ function createApp(env) {
 
   function doPoll(p) {
     if (!pollAlive(p)) return;
-    readBot(p.id, function (res, parsed) {
+    readBot(p.id, 'poll', function (res, parsed) {
       if (!pollAlive(p)) return;
       var th = threadFor(p.id);
       var t = now();
@@ -338,7 +441,7 @@ function createApp(env) {
           T.syncAgentReplies(th, parsed.replies);
           th.snapshot = parsed.replies;
           th.baselineKnown = true;
-          sendThread(p.id);
+          sendThread(p.id, false);
           fresh = [];
         } else {
           fresh = R.newReplies(th.snapshot || [], parsed.replies);
@@ -347,12 +450,26 @@ function createApp(env) {
           fresh.forEach(function (r) { T.push(th, 'A', r); });
           th.snapshot = parsed.replies;
           th.snapshotOk = true;
+          th.pending = null;
+          th.sentAt = 0;
           p.gotReply = true;
           p.lastNewAt = t;
           th.state = P.CHAT_ONLINE;
-          sendThread(p.id);
+          sendThread(p.id, false);
         } else if (p.gotReply && t - p.lastNewAt >= QUIET_MS) {
           stopPolling();
+          return;
+        }
+      } else {
+        if (res.code === 'AUTH_REQUIRED') {
+          stopPolling();
+          configured = { ready: false, text: 'Sign in in settings' };
+          sendBots(false);
+          return;
+        }
+        if (res.code === 'INVALID_ARGS') {
+          stopPolling();
+          setState(p.id, P.CHAT_ERROR, res.message || 'Bot unavailable');
           return;
         }
       }
@@ -387,27 +504,52 @@ function createApp(env) {
   function onOpen(payload) {
     var id = resolveBot(payload);
     if (!id) { log('open: unknown bot'); return; }
-    if (activeId !== id) stopPolling();
+    if (activeId !== id) {
+      stopPolling();
+      cancelQueuedReads(function (j) { return (j.kind === 'poll' || j.kind === 'open') && j.id !== id; });
+    }
     activeId = id;
+    lastThreadSig = null;
     var th = threadFor(id);
-    sendThread(id);
-    readBot(id, function (res, parsed) {
+    if (th.entries.length > 0 || th.state !== P.CHAT_ONLINE) {
+      sendThread(id, true);
+    }
+    readBot(id, 'open', function (res, parsed) {
       if (parsed) {
+        var fresh = (th.pending && th.snapshot) ? R.newReplies(th.snapshot, parsed.replies) : [];
         T.syncAgentReplies(th, parsed.replies);
-        if (!th.pending) {
+        if (!th.pending || fresh.length > 0) {
           th.snapshot = parsed.replies;
           th.snapshotOk = true;
           th.baselineKnown = true;
+          if (fresh.length > 0) {
+            th.pending = null;
+            th.sentAt = 0;
+            if (th.state === P.CHAT_THINKING || th.state === P.CHAT_NO_REPLY ||
+                th.state === P.CHAT_UNCERTAIN || th.state === P.CHAT_ERROR) {
+              th.state = P.CHAT_ONLINE;
+            }
+          } else if (th.state === P.CHAT_ERROR) {
+            th.state = P.CHAT_ONLINE;
+          }
         } else if (!th.baselineKnown && !th.snapshot) {
           th.snapshot = parsed.replies;
           th.baselineKnown = true;
         }
-        if (th.state === P.CHAT_ERROR) th.state = P.CHAT_ONLINE;
-        sendThread(id);
+        // If user returned to a chat still waiting for a reply, resume polling
+        // or mark NO_REPLY if the budget already elapsed while away.
+        if (th.pending && th.state === P.CHAT_THINKING && activeId === id && !poll) {
+          if (th.sentAt && now() - th.sentAt >= POLL_BUDGET_MS) {
+            th.state = P.CHAT_NO_REPLY;
+          } else {
+            startPolling(id, th.sentAt || now());
+          }
+        }
+        sendThread(id, false);
       } else if (res.code === 'AUTH_REQUIRED') {
         configured = { ready: false, text: 'Sign in in settings' };
-        sendBots();
-      } else if (th.entries.length === 0) {
+        sendBots(false);
+      } else if (th.entries.length === 0 && th.state !== P.CHAT_SENDING && th.state !== P.CHAT_THINKING) {
         setState(id, P.CHAT_ERROR, 'Could not load replies');
       }
     });
@@ -421,44 +563,52 @@ function createApp(env) {
     if (!text || U.byteLength(text) >= P.SEND_BYTES) { log('send: bad text length'); return; }
     var th = threadFor(id);
     if (th.state === P.CHAT_SENDING) { log('send: already sending'); return; }
-    if (activeId !== id) { stopPolling(); activeId = id; }
+    if (activeId !== id) {
+      stopPolling();
+      cancelQueuedReads(function (j) { return j.kind === 'poll'; });
+      activeId = id;
+      lastThreadSig = null;
+    }
     stopPolling();
+    cancelQueuedReads(function (j) { return j.kind === 'poll'; });
 
     function doSend(snapshot, snapshotOk) {
       th.snapshot = snapshot;
       th.snapshotOk = snapshotOk;
       th.baselineKnown = snapshot !== null;
       th.state = P.CHAT_SENDING;
-      runAction('send_to_agent', { message: text, chat_id: id }, function (res) {
+      runSendAction(id, text, function (res) {
         if (res.ok) {
           T.push(th, 'U', text);
           th.pending = text;
+          th.sentAt = now();
           th.state = P.CHAT_THINKING;
-          sendThread(id);
-          if (activeId === id) startPolling(id);
+          sendThread(id, false);
+          if (activeId === id) startPolling(id, th.sentAt);
           return;
         }
         var kind = classifySendFailure(res);
         log('send failed: ' + res.code + ' -> ' + kind);
         if (kind === 'auth') {
           configured = { ready: false, text: 'Sign in in settings' };
-          sendBots();
+          sendBots(false);
           th.state = P.CHAT_ERROR;
-          sendThread(id);
+          sendThread(id, false);
           return;
         }
         if (kind === 'not_sent') {
           T.push(th, 'N', 'Not sent: ' + text);
           th.state = P.CHAT_ERROR;
-          sendThread(id);
-          sendState(id, 'Message was not sent');
+          sendThread(id, false);
+          sendState(id, res.message || 'Message was not sent');
           return;
         }
         // Uncertain: never resend automatically.
         T.push(th, 'U', text);
         th.pending = text;
+        th.sentAt = now();
         th.state = P.CHAT_UNCERTAIN;
-        sendThread(id);
+        sendThread(id, false);
       });
     }
 
@@ -467,7 +617,7 @@ function createApp(env) {
     } else {
       th.state = P.CHAT_SENDING;
       sendState(id);
-      readBot(id, function (res, parsed) {
+      readBot(id, 'presend', function (res, parsed) {
         if (parsed) {
           doSend(parsed.replies, true);
           return;
@@ -488,13 +638,17 @@ function createApp(env) {
   function onCheck(payload) {
     var id = resolveBot(payload);
     if (!id) { log('check: unknown bot'); return; }
-    if (activeId !== id) { stopPolling(); activeId = id; }
+    if (activeId !== id) {
+      stopPolling();
+      activeId = id;
+      lastThreadSig = null;
+    }
     var th = threadFor(id);
-    readBot(id, function (res, parsed) {
+    readBot(id, 'check', function (res, parsed) {
       if (!parsed) {
         if (res.code === 'AUTH_REQUIRED') {
           configured = { ready: false, text: 'Sign in in settings' };
-          sendBots();
+          sendBots(false);
         }
         sendState(id, 'Could not read replies');
         return;
@@ -509,21 +663,29 @@ function createApp(env) {
           th.state === P.CHAT_ERROR) {
         if (fresh.length > 0 || th.state !== P.CHAT_UNCERTAIN) th.state = P.CHAT_ONLINE;
       }
-      if (fresh.length > 0) th.pending = null;
-      sendThread(id);
+      if (fresh.length > 0) {
+        th.pending = null;
+        th.sentAt = 0;
+        if (poll && poll.id === id) stopPolling();
+      }
+      var sent = sendThread(id, false);
       if (th.state === P.CHAT_UNCERTAIN) sendState(id, 'No new reply yet');
+      else if (!sent) sendState(id);
     });
   }
 
   function onLeave() {
+    var prev = activeId;
     stopPolling();
     activeId = null;
+    lastThreadSig = null;
+    cancelQueuedReads(function (j) { return j.kind === 'poll' || (j.kind === 'open' && j.id === prev); });
   }
 
   function onHello() {
     start();
-    sendBots();
-    if (activeId) sendThread(activeId);
+    sendBots(true);
+    if (activeId) sendThread(activeId, true);
   }
 
   function intField(v) {
@@ -553,7 +715,7 @@ function createApp(env) {
 }
 
 module.exports = {
-  createApp: createApp, classifySendFailure: null,
+  createApp: createApp, classifySendFailure: classifySendFailure,
   POLL_DELAYS_MS: POLL_DELAYS_MS, POLL_BUDGET_MS: POLL_BUDGET_MS, QUIET_MS: QUIET_MS,
-  ACTION_TIMEOUT_MS: ACTION_TIMEOUT_MS
+  ACTION_TIMEOUT_MS: ACTION_TIMEOUT_MS, ACTION_WATCHDOG_MS: ACTION_WATCHDOG_MS
 };

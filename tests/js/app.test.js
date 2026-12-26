@@ -385,3 +385,139 @@ test('thread encoding round-trips and drops oldest entries to fit', function () 
   for (var i = 0; i < 40; i++) T.push(th, 'A', 'r' + i);
   assert.strictEqual(th.entries.length, T.MAX_ENTRIES);
 });
+
+test('single oversized reply is truncated UTF-8-safely instead of encoding empty', function () {
+  var U = require('../../src/pkjs/utf8');
+  var huge = 'é'.repeat(2500);  // 5000 UTF-8 bytes
+  var enc = T.encode([{ role: 'A', text: huge }], 4095);
+  assert.ok(enc.length > 0);
+  assert.strictEqual(enc[0], 'A');
+  assert.ok(U.byteLength(enc) <= 4095);
+  assert.ok(enc.endsWith('\u2026'));
+});
+
+test('repeated unchanged configured/chats updates do not spam BLE; hello forces resend', function () {
+  var b = boot();
+  var sentAfterBoot = b.fake.sent.length;
+  // Plugin refreshes configured every 60s with identical state.
+  b.fake.subs.configured.onData({ instances: [{ instanceId: 'grok-bot', properties: {
+    configured: { boolean: { value: true }, shortText: { text: 'Connected' } } } }] });
+  b.fake.subs.chats.onData({ instances: [
+    { instanceId: 'id-atlas', properties: { name: { shortText: { text: 'Atlas' } } } },
+    { instanceId: 'id-twin-1', properties: { name: { shortText: { text: 'Twin' } } } },
+    { instanceId: 'id-twin-2', properties: { name: { shortText: { text: 'Twin' } } } }
+  ] });
+  assert.strictEqual(b.fake.sent.length, sentAfterBoot);
+  // Explicit watch hello always forces a fresh push.
+  b.app.onAppMessage({ payload: { hello: 1 } });
+  assert.ok(b.fake.sent.length > sentAfterBoot);
+});
+
+test('send coalesces with an in-flight open read instead of issuing a second read', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  // User sends while the open read is still in flight.
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'fast' } });
+  await answerRead(b, 'Atlas: prior');
+  // Next plugin call must be send_to_agent directly, NOT a second read_grok_bot.
+  var s = nextCall(b, 'send_to_agent');
+  assert.strictEqual(s.req.args.message, 'fast');
+  s.resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  assert.strictEqual(lastThread(b).status, P.CHAT_THINKING);
+});
+
+test('switching bots cancels queued reads for the previous bot', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  // Open twin-1 while atlas read is in flight, then immediately switch to twin-2.
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-twin-1' } });
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-twin-2' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  // twin-1's queued open read should have been dropped; next read is twin-2.
+  var c = await answerRead(b, 'Twin: hi');
+  assert.strictEqual(c.req.args.chat_id, 'id-twin-2');
+  assert.strictEqual(reads(b), 0);
+});
+
+test('hung plugin promise triggers JS watchdog timeout without deadlocking queue', async function () {
+  var b = boot();
+  var appMod = require('../../src/pkjs/app');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await h.flush();
+  nextCall(b, 'read_grok_bot'); // intentionally never resolve or reject
+  b.clock.advance(appMod.ACTION_WATCHDOG_MS);
+  await h.flush();
+  assert.strictEqual(b.app._debug().busy, false);
+  // Queue still works for subsequent actions.
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 'id-atlas' } });
+  var c = await answerRead(b, 'Atlas: recovered');
+  assert.strictEqual(c.req.args.chat_id, 'id-atlas');
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.text; }), ['recovered']);
+});
+
+test('polling stops immediately on AUTH_REQUIRED and INVALID_ARGS', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas has no replies yet.');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'hi' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b.clock.advance(4000);
+  await failRead(b, { ok: false, code: 'AUTH_REQUIRED', message: 'expired' });
+  assert.strictEqual(b.app._debug().polling, false);
+  var botsMsgs = b.fake.sent.filter(function (m) { return m.cmd === P.PCMD_BOTS; });
+  assert.strictEqual(botsMsgs[botsMsgs.length - 1].status, P.LINK_SIGNED_OUT);
+
+  var b2 = boot();
+  b2.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b2, 'Atlas has no replies yet.');
+  b2.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'hi' } });
+  await h.flush();
+  nextCall(b2, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b2.clock.advance(4000);
+  await failRead(b2, { ok: false, code: 'INVALID_ARGS', message: 'Atlas is unavailable.' });
+  assert.strictEqual(b2.app._debug().polling, false);
+  assert.strictEqual(states(b2)[states(b2).length - 1], P.CHAT_ERROR);
+});
+
+test('reopening a thinking chat picks up an arrived reply and clears pending', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old');
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'question' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_LEAVE } });
+  b.clock.advance(10000);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas: old\n\nanswer while away');
+  assert.strictEqual(lastThread(b).status, P.CHAT_ONLINE);
+  assert.strictEqual(b.app._debug().threads['id-atlas'].pending, null);
+  assert.strictEqual(b.app._debug().polling, false);
+});
+
+test('sender watchdog recovers when sendAppMessage hangs without ack/nack', function () {
+  var createSender = require('../../src/pkjs/sender').createSender;
+  var SEND_TIMEOUT_MS = require('../../src/pkjs/sender').SEND_TIMEOUT_MS;
+  var clock = h.createClock();
+  var attempts = 0;
+  var delivered = [];
+  var sender = createSender(function (m, ack) {
+    attempts++;
+    if (attempts >= 2) { delivered.push(m); ack(); }
+    // First attempt deliberately never invokes ack or nack.
+  }, clock.schedule, function () {}, clock.cancel);
+
+  var doneOk = null;
+  sender.send({ cmd: 1 }, function (ok) { doneOk = ok; });
+  assert.strictEqual(attempts, 1);
+  clock.advance(SEND_TIMEOUT_MS + 300);
+  assert.strictEqual(attempts, 2);
+  assert.strictEqual(doneOk, true);
+  assert.strictEqual(delivered.length, 1);
+  assert.strictEqual(clock.pending(), 0);
+});

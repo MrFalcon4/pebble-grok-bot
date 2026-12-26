@@ -145,6 +145,7 @@ static void layer_update(Layer *layer, GContext *ctx) {
 }
 
 static void open_selected(void) {
+  if (chat_window_is_open()) return;
   if (s_m->count == 0 || s_m->selected < 0 || s_m->selected >= s_m->count) return;
   if (s_m->link != LINK_OK && !s_m->from_cache) return;
   chat_window_open(s_m, s_m->bots[s_m->selected].id);
@@ -155,6 +156,7 @@ static void move_sel(int d) {
   int n = s_m->selected + d;
   if (n < 0) n = 0;
   if (n >= s_m->count) n = s_m->count - 1;
+  if (n == s_m->selected) return;
   s_m->selected = n;
   layer_mark_dirty(s_layer);
 }

@@ -35,7 +35,7 @@ static bool thread_is_ours(void) {
   return strncmp(s_m->thread_id, s_bot_id, ID_BYTES) == 0;
 }
 
-// ---------- layout ----------
+// ---------- layout & geometry cache ----------
 
 typedef struct {
   int content_top;
@@ -43,6 +43,26 @@ typedef struct {
   int bar_top;
   int bar_bottom;
 } Layout;
+
+typedef struct {
+  uint16_t w;
+  uint16_t h;
+  uint16_t text_h;
+  int16_t y;            // offset from content top
+} BubbleGeo;
+
+static BubbleGeo s_geo[MAX_MSGS];
+static int s_geo_count;
+static int s_geo_content_h;
+static uint32_t s_geo_rev;
+static int s_geo_width;
+static bool s_geo_typing;
+static bool s_geo_valid;
+
+static const char *s_pill_label_cache;
+static int s_pill_w_cache;
+static const char *s_bar_label_cache;
+static int s_bar_w_cache;
 
 static Layout layout_for(GRect b) {
   Layout l;
@@ -53,23 +73,56 @@ static Layout layout_for(GRect b) {
   return l;
 }
 
-static int msg_height(const ThreadMsg *msg) {
-  int max_w = (msg->role == 'U' ? BUBBLE_MAX_W : 176) - 2 * BUBBLE_PAD_X;
-  GSize sz = ui_measure(msg->text, FONT_KEY_GOTHIC_18, max_w);
-  return sz.h + 2 * BUBBLE_PAD_Y;
+static bool is_typing_state(void) {
+  return thread_is_ours() && (s_m->chat_state == CHAT_THINKING || s_m->chat_state == CHAT_SENDING);
 }
 
-static int content_height(void) {
-  if (!thread_is_ours()) return 0;
-  int h = 6;
-  for (int i = 0; i < s_m->msg_count; i++) h += msg_height(&s_m->msgs[i]) + MSG_GAP;
-  if (s_m->chat_state == CHAT_THINKING || s_m->chat_state == CHAT_SENDING) h += 30;
-  return h + 2;
+static void ensure_layout(int view_w) {
+  bool ours = thread_is_ours();
+  bool typing = is_typing_state();
+  if (s_geo_valid && s_geo_width == view_w && s_geo_typing == typing &&
+      ((!ours && s_geo_count == 0) || (ours && s_geo_rev == s_m->thread_rev && s_geo_count == s_m->msg_count))) {
+    return;
+  }
+  s_geo_valid = true;
+  s_geo_width = view_w;
+  s_geo_typing = typing;
+  if (!ours) {
+    s_geo_count = 0;
+    s_geo_content_h = 0;
+    return;
+  }
+  s_geo_rev = s_m->thread_rev;
+  int count = s_m->msg_count;
+  if (count > MAX_MSGS) count = MAX_MSGS;
+  s_geo_count = count;
+  GFont font = fonts_get_system_font(FONT_KEY_GOTHIC_18);
+  int y = 6;
+  for (int i = 0; i < count; i++) {
+    const ThreadMsg *msg = &s_m->msgs[i];
+    int max_outer = msg->role == 'U' ? BUBBLE_MAX_W : 176;
+    if (max_outer > view_w - 16) max_outer = view_w - 16;
+    int max_w = max_outer - 2 * BUBBLE_PAD_X;
+    GSize sz = graphics_text_layout_get_content_size(msg->text, font, GRect(0, 0, max_w, 2000),
+                                                     GTextOverflowModeWordWrap, GTextAlignmentLeft);
+    int w = sz.w + 2 * BUBBLE_PAD_X;
+    if (w > max_outer) w = max_outer;
+    if (w < 28) w = 28;
+    int h = sz.h + 2 * BUBBLE_PAD_Y;
+    s_geo[i].w = (uint16_t)w;
+    s_geo[i].h = (uint16_t)h;
+    s_geo[i].text_h = (uint16_t)sz.h;
+    s_geo[i].y = (int16_t)y;
+    y += h + MSG_GAP;
+  }
+  if (typing) y += 30;
+  s_geo_content_h = y + 2;
 }
 
-static void clamp_scroll(const Layout *l) {
+static void clamp_scroll(int view_w, const Layout *l) {
+  ensure_layout(view_w);
   int view = l->content_bottom - l->content_top;
-  int max = content_height() - view;
+  int max = s_geo_content_h - view;
   if (max < 0) max = 0;
   if (s_stick_bottom) s_scroll = max;
   if (s_scroll > max) s_scroll = max;
@@ -96,9 +149,13 @@ static void draw_header(GContext *ctx, GRect b) {
   ui_avatar(ctx, GPoint(20, 16), 11, name, false);
 
   const char *st = status_label();
-  GSize ss = ui_measure(st, FONT_KEY_GOTHIC_14_BOLD, 100);
-  int pill_w = ss.w + 12;
-  if (pill_w < 30) pill_w = 30;
+  if (st != s_pill_label_cache) {
+    GSize ss = ui_measure(st, FONT_KEY_GOTHIC_14_BOLD, 100);
+    s_pill_w_cache = ss.w + 12;
+    if (s_pill_w_cache < 30) s_pill_w_cache = 30;
+    s_pill_label_cache = st;
+  }
+  int pill_w = s_pill_w_cache;
   GRect pill = GRect(b.size.w - 6 - pill_w, 7, pill_w, 18);
   bool accent = comm_connected() && (s_m->chat_state == CHAT_SENDING || s_m->chat_state == CHAT_THINKING);
   bool warn = comm_connected() && s_m->chat_state == CHAT_UNCERTAIN;
@@ -121,16 +178,11 @@ static void draw_header(GContext *ctx, GRect b) {
   graphics_draw_line(ctx, GPoint(0, HEADER_H - 1), GPoint(b.size.w, HEADER_H - 1));
 }
 
-static void draw_bubble(GContext *ctx, GRect b, const ThreadMsg *msg, int y) {
+static void draw_bubble(GContext *ctx, GRect b, const ThreadMsg *msg, const BubbleGeo *g, int y) {
   bool user = msg->role == 'U';
   bool note = msg->role == 'N';
-  int max_outer = user ? BUBBLE_MAX_W : 176;
-  int max_w = max_outer - 2 * BUBBLE_PAD_X;
-  GSize sz = ui_measure(msg->text, FONT_KEY_GOTHIC_18, max_w);
-  int w = sz.w + 2 * BUBBLE_PAD_X;
-  if (w > max_outer) w = max_outer;
-  if (w < 28) w = 28;
-  int h = sz.h + 2 * BUBBLE_PAD_Y;
+  int w = g->w;
+  int h = g->h;
   int x = user ? b.size.w - 8 - w : 8;
   if (note) x = (b.size.w - w) / 2;
   GRect r = GRect(x, y, w, h);
@@ -142,7 +194,8 @@ static void draw_bubble(GContext *ctx, GRect b, const ThreadMsg *msg, int y) {
   } else {
     ui_fill_round(ctx, r, 8, GColorDarkGray);
   }
-  ui_text(ctx, msg->text, FONT_KEY_GOTHIC_18, GRect(x + BUBBLE_PAD_X, y + BUBBLE_PAD_Y - 3, w - 2 * BUBBLE_PAD_X, sz.h + 6),
+  ui_text(ctx, msg->text, FONT_KEY_GOTHIC_18,
+          GRect(x + BUBBLE_PAD_X, y + BUBBLE_PAD_Y - 3, w - 2 * BUBBLE_PAD_X, g->text_h + 6),
           user ? GColorBlack : (note ? GColorLightGray : GColorWhite), GTextAlignmentLeft,
           GTextOverflowModeWordWrap);
 }
@@ -155,30 +208,30 @@ static void draw_typing(GContext *ctx, int y) {
 }
 
 static void draw_messages(GContext *ctx, GRect b, GRect full, const Layout *l) {
-  clamp_scroll(l);
-  // Clip to the content area.
-  GRect clip = GRect(0, l->content_top, b.size.w, l->content_bottom - l->content_top);
-  graphics_context_set_fill_color(ctx, GColorBlack);
-  int y = l->content_top + 6 - s_scroll;
-  int count = thread_is_ours() ? s_m->msg_count : 0;
-  if (count == 0 && !(thread_is_ours() && (s_m->chat_state == CHAT_THINKING || s_m->chat_state == CHAT_SENDING))) {
+  clamp_scroll(b.size.w, l);
+  int clip_top = l->content_top;
+  int clip_bottom = l->content_bottom;
+  int count = s_geo_count;
+  if (count == 0 && !s_geo_typing) {
     const char *hint = s_m->note[0] && thread_is_ours() ? s_m->note : "Press SELECT and speak to send a message.";
-    ui_text(ctx, hint, FONT_KEY_GOTHIC_18, GRect(16, l->content_top + 40, b.size.w - 32, 80), GColorLightGray,
+    ui_text(ctx, hint, FONT_KEY_GOTHIC_18, GRect(16, clip_top + 40, b.size.w - 32, 80), GColorLightGray,
             GTextAlignmentCenter, GTextOverflowModeWordWrap);
   }
+  int base_y = clip_top - s_scroll;
+  int typing_y = base_y + 6;
   for (int i = 0; i < count; i++) {
-    const ThreadMsg *msg = &s_m->msgs[i];
-    int h = msg_height(msg);
-    if (y + h > clip.origin.y && y < clip.origin.y + clip.size.h) draw_bubble(ctx, b, msg, y);
-    y += h + MSG_GAP;
+    int y = base_y + s_geo[i].y;
+    int h = s_geo[i].h;
+    if (y + h > clip_top && y < clip_bottom) draw_bubble(ctx, b, &s_m->msgs[i], &s_geo[i], y);
+    typing_y = y + h + MSG_GAP;
   }
-  if (count > 0 && thread_is_ours() && (s_m->chat_state == CHAT_THINKING || s_m->chat_state == CHAT_SENDING)) {
-    if (y + 24 > clip.origin.y && y < clip.origin.y + clip.size.h) draw_typing(ctx, y);
+  if (count > 0 && s_geo_typing) {
+    if (typing_y + 24 > clip_top && typing_y < clip_bottom) draw_typing(ctx, typing_y);
   }
   // Repaint header/bar areas that bubbles may have overlapped.
   graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, GRect(0, 0, b.size.w, l->content_top), 0, GCornerNone);
-  graphics_fill_rect(ctx, GRect(0, l->content_bottom, b.size.w, full.size.h - l->content_bottom), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, 0, b.size.w, clip_top), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, clip_bottom, b.size.w, full.size.h - clip_bottom), 0, GCornerNone);
 }
 
 static void draw_bar(GContext *ctx, GRect b, const Layout *l) {
@@ -192,11 +245,15 @@ static void draw_bar(GContext *ctx, GRect b, const Layout *l) {
 #else
   label = enabled ? "SELECT  Talk" : "No phone";
 #endif
-  GSize ls = ui_measure(label, FONT_KEY_GOTHIC_18_BOLD, 160);
-  int total = ls.w + 20;
+  if (label != s_bar_label_cache) {
+    GSize ls = ui_measure(label, FONT_KEY_GOTHIC_18_BOLD, 160);
+    s_bar_w_cache = ls.w;
+    s_bar_label_cache = label;
+  }
+  int total = s_bar_w_cache + 20;
   int x = bar.origin.x + (bar.size.w - total) / 2;
   ui_mic_glyph(ctx, GPoint(x + 6, bar.origin.y + bar.size.h / 2 + 1), fg);
-  ui_text(ctx, label, FONT_KEY_GOTHIC_18_BOLD, GRect(x + 20, bar.origin.y - 1, ls.w + 6, 26), fg,
+  ui_text(ctx, label, FONT_KEY_GOTHIC_18_BOLD, GRect(x + 20, bar.origin.y - 1, s_bar_w_cache + 6, 26), fg,
           GTextAlignmentLeft, GTextOverflowModeTrailingEllipsis);
 }
 
@@ -269,8 +326,9 @@ static void layer_update(Layer *layer, GContext *ctx) {
 // ---------- dictation ----------
 
 static void submit_text(const char *text) {
-  if (!comm_connected()) return;
+  if (!comm_connected() || !text || !text[0]) return;
   if (s_m->chat_state == CHAT_SENDING) return;
+  if (!comm_send_text(s_bot_id, text)) return;
   if (!thread_is_ours()) {
     model_clear_thread(s_m);
     utf8_copy(s_m->thread_id, ID_BYTES, s_bot_id);
@@ -279,7 +337,6 @@ static void submit_text(const char *text) {
   s_m->chat_state = CHAT_SENDING;
   s_m->note[0] = '\0';
   s_stick_bottom = true;
-  comm_send_text(s_bot_id, text);
   layer_mark_dirty(s_layer);
 }
 
@@ -287,9 +344,16 @@ static void dictation_cb(DictationSession *session, DictationSessionStatus statu
   if (status == DictationSessionStatusSuccess && transcription && transcription[0]) {
     char text[SEND_BYTES];
     utf8_copy(text, sizeof(text), transcription);
-    // Collapse newlines.
-    for (char *p = text; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
-    submit_text(text);
+    // Normalize whitespace/control bytes and trim both ends so we never send empty text.
+    for (char *p = text; *p; p++) {
+      unsigned char ch = (unsigned char)*p;
+      if (ch == '\n' || ch == '\r' || ch == '\t' || ch < 0x20 || ch == 0x7f) *p = ' ';
+    }
+    char *start = text;
+    while (*start == ' ') start++;
+    size_t len = strlen(start);
+    while (len > 0 && start[len - 1] == ' ') start[--len] = '\0';
+    if (len > 0) submit_text(start);
   } else if (status != DictationSessionStatusSuccess) {
     APP_LOG(APP_LOG_LEVEL_INFO, "dictation status %d", (int)status);
   }
@@ -302,6 +366,7 @@ static void start_talk(void) {
     layer_mark_dirty(s_layer);
     return;
   }
+  if (s_m->chat_state == CHAT_SENDING) return;
 #ifdef GROKBOT_DEMO
   submit_text("Move the design review to Thursday");
   return;
@@ -325,15 +390,19 @@ void chat_window_demo_send(const char *text) { submit_text(text); }
 // ---------- input ----------
 
 static void scroll_by(int dy) {
+  if (!s_layer) return;
   GRect b = layer_get_unobstructed_bounds(s_layer);
   Layout l = layout_for(b);
+  ensure_layout(b.size.w);
   int view = l.content_bottom - l.content_top;
-  int max = content_height() - view;
+  int max = s_geo_content_h - view;
   if (max < 0) max = 0;
-  s_scroll += dy;
-  if (s_scroll < 0) s_scroll = 0;
-  if (s_scroll > max) s_scroll = max;
-  s_stick_bottom = s_scroll >= max;
+  int next = s_scroll + dy;
+  if (next < 0) next = 0;
+  if (next > max) next = max;
+  s_stick_bottom = next >= max;
+  if (next == s_scroll) return;
+  s_scroll = next;
   layer_mark_dirty(s_layer);
 }
 
@@ -341,11 +410,13 @@ static void menu_activate(void) {
   int sel = s_menu_sel;
   s_menu = false;
   if (sel == 0) {
-    if (comm_connected()) comm_send_check(s_bot_id);
+    if (comm_connected() && comm_send_check(s_bot_id)) {
+      utf8_copy(s_m->note, NOTE_BYTES, "Checking...");
+    }
   } else {
     window_stack_pop(true);
   }
-  layer_mark_dirty(s_layer);
+  if (s_layer) layer_mark_dirty(s_layer);
 }
 
 static void up_click(ClickRecognizerRef r, void *ctx) {
@@ -410,7 +481,7 @@ void chat_window_touch(const TouchEvent *e) {
       } else if (!grect_contains_point(&panel, &pt)) {
         s_menu = false;
       }
-      layer_mark_dirty(s_layer);
+      if (s_layer) layer_mark_dirty(s_layer);
       return;
     }
     if (e->y >= l.bar_top && e->y < l.bar_bottom) start_talk();
@@ -431,12 +502,15 @@ static void win_unload(Window *w) {
   }
   layer_destroy(s_layer);
   s_layer = NULL;
-  comm_send_leave();
+  s_geo_valid = false;
+  if (s_bot_id[0]) {
+    comm_send_leave();
+    s_bot_id[0] = '\0';
+  }
 }
 
 static void win_appear(Window *w) {
-  s_stick_bottom = true;
-  layer_mark_dirty(s_layer);
+  if (s_layer) layer_mark_dirty(s_layer);
 }
 
 void chat_window_open(Model *m, const char *bot_id) {
@@ -444,7 +518,7 @@ void chat_window_open(Model *m, const char *bot_id) {
   bool same = strncmp(m->thread_id, bot_id, ID_BYTES) == 0;
   utf8_copy(s_bot_id, ID_BYTES, bot_id);
   utf8_copy(m->last_id, ID_BYTES, bot_id);
-  model_mark_dirty(m);
+  model_mark_dirty_flags(m, MODEL_DIRTY_META);
   if (!same) {
     model_clear_thread(m);
     utf8_copy(m->thread_id, ID_BYTES, bot_id);
@@ -454,13 +528,14 @@ void chat_window_open(Model *m, const char *bot_id) {
   s_menu = false;
   s_scroll = 0;
   s_stick_bottom = true;
+  s_geo_valid = false;
   if (!s_win) {
     s_win = window_create();
     window_set_background_color(s_win, GColorBlack);
     window_set_window_handlers(s_win, (WindowHandlers){ .load = win_load, .unload = win_unload, .appear = win_appear });
     window_set_click_config_provider(s_win, click_config);
   }
-  window_stack_push(s_win, true);
+  if (!window_stack_contains_window(s_win)) window_stack_push(s_win, true);
   comm_send_open(s_bot_id);
 }
 
