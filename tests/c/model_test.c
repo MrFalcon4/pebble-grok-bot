@@ -402,6 +402,12 @@ static void test_merge(void) {
   // Bot slot 10 was untouched because only META was dirty.
   CHECK(g_persist[10].data[0] == (uint8_t)('b' ^ 0xFF));
 
+  // Interleaved user message between split fragments must not duplicate the second fragment.
+  set(m, "bot-a", "APara1\x1e" "Umid\x1e" "APara2");
+  merge(m, "bot-a", "APara1\n\nPara2");
+  dump(m, d, sizeof(d));
+  CHECK(strcmp(d, "A:Para1\n\nPara2|U:mid") == 0);
+
   free(restored);
   free(r);
   free(m);

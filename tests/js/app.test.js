@@ -638,3 +638,93 @@ test('sender watchdog recovers when sendAppMessage hangs without ack/nack', func
   assert.strictEqual(delivered.length, 1);
   assert.strictEqual(clock.pending(), 0);
 });
+
+test('reconstructTail skips final network call when oldest prefix has no blank line', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var replies = ['Short old reply', 'Newer reply\n\nwith two paragraphs'];
+  var calls = 0;
+  for (var i = 0; i < 10; i++) {
+    await h.flush();
+    if (!b.fake.invocations.length) break;
+    var c = nextCall(b, 'read_grok_bot');
+    calls++;
+    c.resolve({ ok: true, text: pluginReadText('Atlas', replies, c.req.args.limit) });
+    await h.flush();
+    await h.flush();
+  }
+  assert.strictEqual(calls, 2, 'should finish in limit:8 + limit:1 without extra limit:2 read');
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.text; }), replies);
+});
+
+test('reconstructTail stops early once newest replies already fill watch thread budget', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  var big1 = ('Older A ' + 'a'.repeat(120) + '\n\n') + 'b'.repeat(120);
+  var big2 = ('Older B ' + 'c'.repeat(120) + '\n\n') + 'd'.repeat(120);
+  var big3 = ('Older C ' + 'e'.repeat(120) + '\n\n') + 'f'.repeat(120);
+  var newest1 = 'Recent 1\n\n' + 'x'.repeat(2200);
+  var newest2 = 'Recent 2\n\n' + 'y'.repeat(2200);
+  var replies = [big1, big2, big3, newest1, newest2];
+  var calls = 0;
+  for (var i = 0; i < 10; i++) {
+    await h.flush();
+    if (!b.fake.invocations.length) break;
+    var c = nextCall(b, 'read_grok_bot');
+    calls++;
+    c.resolve({ ok: true, text: pluginReadText('Atlas', replies, c.req.args.limit) });
+    await h.flush();
+    await h.flush();
+  }
+  // limit:8 + limit:1 + limit:2 = 3 calls (already > 4095 B), skips limit:3 and limit:4.
+  assert.strictEqual(calls, 3);
+  // Future poll after send still aligns cleanly with the preserved prefix snapshot.
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'next' } });
+  await h.flush();
+  nextCall(b, 'send_to_agent').resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b.clock.advance(4000);
+  await answerRead(b, 'Atlas', replies.concat(['Fresh answer\n\npart two']));
+  var texts = lastThread(b).entries.map(function (e) { return e.text; });
+  assert.strictEqual(texts[texts.length - 1], 'Fresh answer\n\npart two');
+});
+
+test('cold presend uses single read baseline without running reconstructTail', async function () {
+  var b = boot();
+  var existing = ['Old 1\n\nBody 1', 'Old 2\n\nBody 2', 'Old 3\n\nBody 3'];
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_SEND, id: 'id-atlas', text: 'quick send' } });
+  await h.flush();
+  var pre = nextCall(b, 'read_grok_bot');
+  pre.resolve({ ok: true, text: pluginReadText('Atlas', existing, pre.req.args.limit) });
+  await h.flush();
+  await h.flush();
+  // Next call must be send_to_agent immediately (no limit:1..7 peel before sending!).
+  var s = nextCall(b, 'send_to_agent');
+  assert.strictEqual(s.req.args.message, 'quick send');
+  s.resolve({ ok: true, text: 'sent' });
+  await h.flush();
+  b.clock.advance(4000);
+  await answerRead(b, 'Atlas', existing.concat(['Answer\n\nSecond paragraph']));
+  assert.strictEqual(lastThread(b).status, P.CHAT_ONLINE);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.role + ':' + e.text; }),
+    ['U:quick send', 'A:Answer\n\nSecond paragraph']);
+});
+
+test('manual check recovers cleanly if another reply arrives mid-reconstruction', async function () {
+  var b = boot();
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_OPEN, id: 'id-atlas' } });
+  await answerRead(b, 'Atlas', ['old']);
+  b.app.onAppMessage({ payload: { cmd: P.WCMD_CHECK, id: 'id-atlas' } });
+
+  // First limit:8 sees ['old', 'R1\n\nP2'].
+  await h.flush();
+  var c1 = nextCall(b, 'read_grok_bot');
+  c1.resolve({ ok: true, text: pluginReadText('Atlas', ['old', 'R1\n\nP2'], c1.req.args.limit) });
+  await h.flush();
+  await h.flush();
+
+  // Before limit:1 runs, a brand new reply 'R2' arrives on the server!
+  var updated = ['old', 'R1\n\nP2', 'R2'];
+  await answerRead(b, 'Atlas', updated);
+  assert.deepStrictEqual(lastThread(b).entries.map(function (e) { return e.text; }), updated);
+});
