@@ -3,7 +3,7 @@
 
 Pixel-aligned black line art on a transparent background:
 rounded chat bubble with a tail and two solid 3x3 eyes.
-Bubble outline is 2 px. No anti-aliasing.
+Bubble outline is one continuous 2 px stroke. No anti-aliasing.
 """
 
 from __future__ import annotations
@@ -17,10 +17,12 @@ SIZE = 25
 BLACK = (0, 0, 0, 255)
 CLEAR = (0, 0, 0, 0)
 
-# '#' = solid black, '.' = transparent. 25 rows of 25 columns.
-# Outer silhouette matches the previous icon (bbox x=2..22, y=2..22).
-# Bubble outline is 2 px; eyes are solid 3x3 blocks.
+# '#' = opaque black (0,0,0,255); '.' = fully transparent.
+# 25 rows of 25 columns. Bubble outline is one continuous 2 px stroke:
+# the tail's left edge continues the bubble's left side, and its diagonal
+# joins the bottom edge. Eyes are solid 3x3 blocks.
 PIXELS = [
+    ".........................",
     ".........................",
     ".........................",
     ".....###############.....",
@@ -35,15 +37,14 @@ PIXELS = [
     "..##.................##..",
     "..##.................##..",
     "...###.............###...",
-    "....###....##########....",
-    ".....####.##.########....",
-    "......###..##............",
-    "......###...##...........",
-    "......###....##..........",
-    "......###...##...........",
-    "......###..##............",
-    "......#####..............",
-    ".......###...............",
+    "....##....###########....",
+    "....##...###########.....",
+    "....##..##...............",
+    "....##.##................",
+    "....####.................",
+    "....###..................",
+    "....##...................",
+    ".........................",
     ".........................",
     ".........................",
 ]
